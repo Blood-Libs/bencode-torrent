@@ -1,0 +1,387 @@
+/// End-to-end tests for BitTorrent v1 (BEP-3), v2 (BEP-52), Hybrid v1+v2, BEP-12, BEP-19,
+/// BEP-27, BEP-47 padding, raw `info` byte-span InfoHash preservation, and Magnet URIs (BEP-9/52/53).
+namespace bencode_torrent
+
+priv fn make_pattern(len: u64, seed_byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i: u64 in 0u64..len {
+        out.push((((i * 17u64) + seed_byte.to_u64()) & 255u64).to_u8())
+    }
+    out
+}
+
+test "torrent: v1 single-file roundtrip, metadata (BEP-12/19/27), piece verify, and magnet" {
+    let payload: Vec<u8> = make_pattern(40000u64, 11u8)
+    let b: TorrentBuilder = TorrentBuilder.single_file(.V1, "sample.bin", 16384u64, payload.view_of())
+    b.set_announce("https://tracker.example.org/announce")
+    b.add_tracker_tier(["https://tracker.example.org/announce", "udp://t1.example.org:6969"])
+    b.add_tracker_tier(["udp://t2.example.org:6969"])
+    b.add_webseed("https://cdn1.example.org/files/")
+    b.add_webseed("https://cdn2.example.org/files/")
+    b.set_creation_date(1700000000i64)
+    b.set_comment("BitTorrent v1 test")
+    b.set_created_by("bencode_torrent/0.1.0")
+    b.set_encoding("UTF-8")
+    b.set_private(true)
+
+    let raw_bytes: Vec<u8> = b.build_bytes()?
+    validate_bencode(raw_bytes.view_of())?
+
+    let t: Torrent = parse_torrent(raw_bytes.view_of())?
+    assert t.version() == .V1
+    assert t.info.is_single_file
+    assert t.info.is_private
+    assert t.info.name == "sample.bin"
+    assert t.info.piece_length == 16384u64
+    assert t.info.total_length == 40000u64
+    assert t.info.files.len() == 1u64
+    assert t.info.pieces_v1.len() == 3u64
+    assert t.info.meta_version.is_none()
+    assert t.info.file_tree.is_none()
+    assert t.info.info_hash_v1.is_some()
+    assert t.info.info_hash_v2.is_none()
+    assert t.announce == .Some("https://tracker.example.org/announce")
+    assert t.announce_list.len() == 2u64
+    assert t.url_list.len() == 2u64
+    assert t.creation_date == .Some(1700000000i64)
+    assert t.comment == .Some("BitTorrent v1 test")
+    assert t.created_by == .Some("bencode_torrent/0.1.0")
+    assert t.encoding == .Some("UTF-8")
+
+    // Exact InfoHash matches SHA-1 of raw `info` dict span
+    let .Some(span) = find_top_dict_value_span(raw_bytes.view_of(), "info", DecodeOptions.strict())? else {
+        assert false
+        return
+    }
+    assert t.info.raw_info == raw_bytes.view_of()[span.start..span.end].to_vec()
+    assert t.info.info_hash_v1 == .Some(InfoHashV1.from_raw_info(raw_bytes.view_of()[span.start..span.end]))
+
+    // Verify all 3 pieces + corrupted piece + out-of-range index
+    assert t.verify_piece_v1(0u64, payload.view_of()[0u64..16384u64])?
+    assert t.verify_piece_v1(1u64, payload.view_of()[16384u64..32768u64])?
+    assert t.verify_piece_v1(2u64, payload.view_of()[32768u64..40000u64])?
+    assert !t.verify_piece_v1(2u64, payload.view_of()[32768u64..39999u64])?
+    assert (try t.verify_piece_v1(3u64, "")) == .Err(.PieceIndexOutOfRange { index: 3u64, count: 3u64 })
+
+    // Re-encoding matches original canonical bytes verbatim
+    assert t.to_bencode_bytes() == raw_bytes
+
+    // Direct Magnet URI generation & roundtrip
+    let mag_uri: str = t.to_magnet_uri()
+    let mag: MagnetUri = parse_magnet(mag_uri)?
+    assert mag.info_hash_v1 == t.info.info_hash_v1
+    assert mag.info_hash_v2.is_none()
+    assert mag.display_name == .Some("sample.bin")
+    assert mag.exact_length == .Some(40000u64)
+    assert mag.trackers.len() == 3u64
+    assert mag.web_seeds.len() == 2u64
+}
+
+test "torrent: v1 multi-file spans piece boundaries and preserves non-standard info keys for exact InfoHash" {
+    let f1: Vec<u8> = make_pattern(10000u64, 3u8)
+    let f2: Vec<u8> = make_pattern(12000u64, 9u8)
+    let b: TorrentBuilder = TorrentBuilder.new(.V1, "album", 16384u64)
+    b.add_file(["disc1", "track01.flac"], f1.view_of())
+    b.add_file(["disc1", "track02.flac"], f2.view_of())
+    let t: Torrent = b.build()?
+    assert t.version() == .V1
+    assert !t.info.is_single_file
+    assert t.info.total_length == 22000u64
+    assert t.info.pieces_v1.len() == 2u64
+
+    // Concatenated byte stream matches piece 0 (16384 bytes) and piece 1 (5616 bytes)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(22000u64)
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+    let all: Vec<u8> = std.bytes.Bytes.into_vec(move stream)
+    assert t.verify_piece_v1(0u64, all.view_of()[0u64..16384u64])?
+    assert t.verify_piece_v1(1u64, all.view_of()[16384u64..22000u64])?
+
+    // Hand-craft a torrent with a custom non-standard key ("source") inside `info`
+    // AND single-string BEP-19 `url-list` AND unsorted keys in lenient mode.
+    let piece0_sha1: [u8; 20] = sha1("hello world")
+    let custom_info_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    custom_info_bytes.push_str("d6:source7:TRACKER6:lengthi11e4:name5:a.txt12:piece lengthi16384e6:pieces20:")
+    custom_info_bytes.push_bytes(piece0_sha1)
+    custom_info_bytes.push_byte(101u8) // 'e'
+    let raw_info_expected: Vec<u8> = std.bytes.Bytes.into_vec(move custom_info_bytes)
+
+    let custom_torrent: std.bytes.Bytes = std.bytes.Bytes.new()
+    custom_torrent.push_str("d4:info")
+    custom_torrent.push_bytes(raw_info_expected.view_of())
+    custom_torrent.push_str("8:url-list23:https://mirror.io/a.txte")
+    let raw_torrent: Vec<u8> = std.bytes.Bytes.into_vec(move custom_torrent)
+
+    // Strict rejects unsorted keys inside `info`, lenient parses and computes EXACT raw InfoHash!
+    assert (try parse_torrent(raw_torrent.view_of())) is .Err(.UnsortedDictKeys { .. })
+    let parsed_custom: Torrent = parse_torrent_with_options(raw_torrent.view_of(), DecodeOptions.lenient())?
+    assert parsed_custom.info.raw_info == raw_info_expected
+    assert parsed_custom.info.info_hash_v1 == .Some(InfoHashV1.from_raw_info(raw_info_expected.view_of()))
+    assert parsed_custom.url_list.len() == 1u64
+    assert parsed_custom.url_list[0u64] == "https://mirror.io/a.txt"
+    assert parsed_custom.verify_piece_v1(0u64, "hello world")?
+
+    // Re-encoding preserves raw_info verbatim so InfoHash remains identical!
+    let re_raw: Vec<u8> = parsed_custom.to_bencode_bytes()
+    let reparsed: Torrent = parse_torrent_with_options(re_raw.view_of(), DecodeOptions.lenient())?
+    assert reparsed.info.info_hash_v1 == parsed_custom.info.info_hash_v1
+}
+
+test "torrent: pure BEP-52 v2 multi-file (empty, small, multi-piece, duplicate content) and Merkle verification" {
+    let big_file: Vec<u8> = make_pattern(70000u64, 5u8)   // > 32 KiB -> needs 3 piece-layer hashes
+    let small_file: Vec<u8> = make_pattern(1200u64, 99u8) // <= 32 KiB -> omitted from piece layers
+    let empty_file: Vec<u8> = Vec.new<u8>()               // 0 bytes -> no pieces root
+
+    let b: TorrentBuilder = TorrentBuilder.new(.V2, "dataset-v2", 32768u64)
+    b.set_announce("https://v2.tracker.test/announce")
+    b.add_file(["dir", "big.bin"], big_file.view_of())
+    b.add_file(["dir", "big_copy.bin"], big_file.view_of()) // identical content deduplicates piece layers
+    b.add_file(["dir", "sub", "small.txt"], small_file.view_of())
+    b.add_file(["empty.dat"], empty_file.view_of())
+
+    let raw: Vec<u8> = b.build_bytes()?
+    validate_bencode(raw.view_of())?
+    let t: Torrent = parse_torrent(raw.view_of())?
+
+    assert t.version() == .V2
+    assert t.info.meta_version == .Some(2i64)
+    assert t.info.info_hash_v1.is_none()
+    assert t.info.info_hash_v2.is_some()
+    assert t.info.pieces_v1.is_empty()
+    assert t.info.file_tree.is_some()
+    assert t.info.files.len() == 4u64
+    assert t.info.total_length == 141200u64
+    // Deduplicated: only 1 piece_layer entry despite 2 identical 70000-byte files!
+    assert t.piece_layers.len() == 1u64
+    assert t.piece_layers[0u64].hashes.len() == 3u64
+    assert t.verify_piece_layers()
+
+    // File-level BEP-52 Merkle verification
+    assert t.verify_file_merkle_v2(["dir", "big.bin"], big_file.view_of())?
+    assert t.verify_file_merkle_v2(["dir", "big_copy.bin"], big_file.view_of())?
+    assert t.verify_file_merkle_v2(["dir", "sub", "small.txt"], small_file.view_of())?
+    assert t.verify_file_merkle_v2(["empty.dat"], empty_file.view_of())?
+
+    // Tampered file fails Merkle verification
+    let bad_big: Vec<u8> = big_file.clone()
+    bad_big[50000u64] = bad_big[50000u64] ^ 0x80u8
+    assert !t.verify_file_merkle_v2(["dir", "big.bin"], bad_big.view_of())?
+
+    // Exact roundtrip
+    assert t.to_bencode_bytes() == raw
+
+    // Magnet URI contains only v2 `btmh:1220<64-hex>`
+    let mag_uri: str = t.to_magnet_uri()
+    assert mag_uri.contains("xt=urn:btmh:1220")
+    assert !mag_uri.contains("xt=urn:btih:")
+    let mag: MagnetUri = parse_magnet(mag_uri)?
+    assert mag.info_hash_v1.is_none()
+    assert mag.info_hash_v2 == t.info.info_hash_v2
+    assert !mag.is_hybrid()
+    assert mag.has_v2()
+}
+
+test "torrent: BEP-52 Hybrid v1+v2 single-file and multi-file (with BEP-47 padding alignment)" {
+    // 1. Single-file Hybrid
+    let sf_data: Vec<u8> = make_pattern(50000u64, 42u8)
+    let sb: TorrentBuilder = TorrentBuilder.single_file(.Hybrid, "linux.iso", 16384u64, sf_data.view_of())
+    sb.set_announce("udp://hybrid.tracker:80")
+    let sf_raw: Vec<u8> = sb.build_bytes()?
+    let sf_t: Torrent = parse_torrent(sf_raw.view_of())?
+    assert sf_t.version() == .Hybrid
+    assert sf_t.info.is_single_file
+    assert sf_t.info.info_hash_v1.is_some()
+    assert sf_t.info.info_hash_v2.is_some()
+    assert sf_t.info.pieces_v1.len() == 4u64
+    assert sf_t.piece_layers.len() == 1u64
+    assert sf_t.verify_piece_layers()
+    assert sf_t.verify_piece_v1(0u64, sf_data.view_of()[0u64..16384u64])?
+    assert sf_t.verify_piece_v1(3u64, sf_data.view_of()[49152u64..50000u64])?
+    assert sf_t.verify_file_merkle_v2(["linux.iso"], sf_data.view_of())?
+    assert sf_t.to_bencode_bytes() == sf_raw
+
+    // 2. Multi-file Hybrid with BEP-47 `.pad/<N>` piece alignment
+    let a_data: Vec<u8> = make_pattern(1000u64, 1u8)  // needs 15384 bytes of BEP-47 padding
+    let b_data: Vec<u8> = make_pattern(35000u64, 2u8) // spans 3 pieces (needs 14152 bytes padding)
+    let c_data: Vec<u8> = make_pattern(500u64, 3u8)   // last file -> no trailing padding
+    let mb: TorrentBuilder = TorrentBuilder.new(.Hybrid, "hybrid-pack", 16384u64)
+    mb.add_file(["a.txt"], a_data.view_of())
+    mb.add_file(["sub", "b.bin"], b_data.view_of())
+    mb.add_file(["c.txt"], c_data.view_of())
+    let mf_raw: Vec<u8> = mb.build_bytes()?
+    let mf_t: Torrent = parse_torrent(mf_raw.view_of())?
+
+    assert mf_t.version() == .Hybrid
+    assert !mf_t.info.is_single_file
+    assert mf_t.info.total_length == 36500u64
+    // 3 real files + 2 BEP-47 padding files = 5 v1 entries; payload_files() filters to 3!
+    assert mf_t.info.files.len() == 5u64
+    assert mf_t.info.files[1u64].is_padding()
+    assert mf_t.info.files[3u64].is_padding()
+    assert mf_t.info.payload_files().len() == 3u64
+    // Pieces: 1 (a + pad) + 3 (b + pad) + 1 (c) = 5 v1 pieces!
+    assert mf_t.info.pieces_v1.len() == 5u64
+
+    // Verify piece 0 = a_data || 15384 zero bytes, and piece 4 = c_data directly!
+    let p0_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    p0_buf.push_bytes(a_data.view_of())
+    for _: u64 in 0u64..15384u64 { p0_buf.push_byte(0u8) }
+    assert mf_t.verify_piece_v1(0u64, p0_buf.view_of())?
+    assert mf_t.verify_piece_v1(1u64, b_data.view_of()[0u64..16384u64])?
+    assert mf_t.verify_piece_v1(2u64, b_data.view_of()[16384u64..32768u64])?
+    assert mf_t.verify_piece_v1(4u64, c_data.view_of())?
+
+    // Verify v2 Merkle trees on all 3 payload files
+    assert mf_t.verify_file_merkle_v2(["a.txt"], a_data.view_of())?
+    assert mf_t.verify_file_merkle_v2(["sub", "b.bin"], b_data.view_of())?
+    assert mf_t.verify_file_merkle_v2(["c.txt"], c_data.view_of())?
+    assert mf_t.verify_piece_layers()
+
+    // Hybrid Magnet URI contains BOTH `btih` and `btmh`
+    let h_uri: str = mf_t.to_magnet_uri()
+    let h_mag: MagnetUri = parse_magnet(h_uri)?
+    assert h_mag.is_hybrid()
+    assert h_mag.info_hash_v1 == mf_t.info.info_hash_v1
+    assert h_mag.info_hash_v2 == mf_t.info.info_hash_v2
+}
+
+test "torrent: rejects path traversal, malformed versions, and corrupted piece layers" {
+    // Builder rejects path traversal & bad piece lengths
+    let bad_b: TorrentBuilder = TorrentBuilder.new(.V1, "../escape", 16384u64)
+    bad_b.add_file(["ok.txt"], "hi")
+    assert (try bad_b.build_bytes()) == .Err(.InvalidPath)
+
+    let bad_seg: TorrentBuilder = TorrentBuilder.new(.V1, "ok", 16384u64)
+    bad_seg.add_file(["dir", "..", "x.txt"], "hi")
+    assert (try bad_seg.build_bytes()) == .Err(.InvalidPath)
+
+    let bad_v2_pl: TorrentBuilder = TorrentBuilder.single_file(.V2, "ok.bin", 24576u64, "hi")
+    assert (try bad_v2_pl.build_bytes()) == .Err(.InvalidPieceLength { value: 24576i64 })
+
+    // Missing info dict
+    assert (try parse_torrent("d8:announce4:http e")) is .Err(_)
+    assert (try parse_torrent("d8:announce4:httpe")) == .Err(.MissingField)
+    assert (try parse_torrent("i42e")) == .Err(.NotADict)
+
+    // Unsupported meta version = 3
+    assert (try parse_torrent("d4:infod9:file treed1:ad0:d6:lengthi0eeee12:meta versioni3e4:name1:a12:piece lengthi16384eee"))
+        == .Err(.InvalidMetaVersion { version: 3i64 })
+
+    // Corrupted piece layer rejected by parse_torrent
+    let big: Vec<u8> = make_pattern(40000u64, 7u8)
+    let vb: TorrentBuilder = TorrentBuilder.single_file(.V2, "big.bin", 16384u64, big.view_of())
+    let raw_v2: Vec<u8> = vb.build_bytes()?
+    let decoded_v2: Value = decode(raw_v2.view_of())?
+    match decoded_v2 {
+        .Dict(entries) => {
+            let mod_entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+            for i: u64 in 0u64..entries.len() {
+                if bytes_eq(entries[i].0.view_of(), "piece layers") {
+                    match entries[i].1 {
+                        .Dict(pl_e) => {
+                            let bad_pl: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+                            for j: u64 in 0u64..pl_e.len() {
+                                match pl_e[j].1 {
+                                    .Bytes(bs) => {
+                                        let corrupted: Vec<u8> = bs.clone()
+                                        corrupted[0u64] = corrupted[0u64] ^ 1u8
+                                        bad_pl.push((pl_e[j].0.clone(), .Bytes(move corrupted)))
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            mod_entries.push((entries[i].0.clone(), .Dict(move bad_pl)))
+                        },
+                        _ => {},
+                    }
+                } else {
+                    mod_entries.push((entries[i].0.clone(), entries[i].1.clone()))
+                }
+            }
+            let corrupted_raw: Vec<u8> = encode(.Dict(move mod_entries))
+            assert (try parse_torrent(corrupted_raw.view_of())) == .Err(.InvalidPieceLayers)
+        },
+        _ => assert false,
+    }
+}
+
+test "magnet: BEP-9, BEP-52 hybrid, RFC 4648 base32, percent-encoding, pe/x.pe, and BEP-53 so" {
+    // 1. v1 Base32 + plus-as-space in dn + x.pe + so ranges
+    let uri_b32: str = "magnet:?xt=urn:btih:VL2MMHO4YXUKFWV63YHTWSBM3GXKSQ2N&dn=Hello+World%21+%2B+UTF8+%C3%A9&xl=123456&tr=https%3A%2F%2Ft1.io%2Fann&tr.1=udp%3A%2F%2Ft2.io%3A6969&ws=https%3A%2F%2Fcdn.io%2Ffile&x.pe=192.0.2.1%3A6881&so=0,2,4-6,9"
+    let m1: MagnetUri = parse_magnet(uri_b32)?
+    assert m1.has_v1()
+    assert !m1.has_v2()
+    assert !m1.is_hybrid()
+    assert m1.info_hash_v1 == .Some(InfoHashV1.from_hex("aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d")?)
+    assert m1.display_name == .Some("Hello World! + UTF8 é")
+    assert m1.exact_length == .Some(123456u64)
+    assert m1.trackers.len() == 2u64
+    assert m1.trackers[0u64] == "https://t1.io/ann"
+    assert m1.trackers[1u64] == "udp://t2.io:6969"
+    assert m1.web_seeds.len() == 1u64
+    assert m1.web_seeds[0u64] == "https://cdn.io/file"
+    assert m1.peers.len() == 1u64
+    assert m1.peers[0u64] == "192.0.2.1:6881"
+    assert m1.select_only.len() == 4u64
+    assert m1.select_only[0u64] == SelectRange { start: 0u64, end: 0u64 }
+    assert m1.select_only[1u64] == SelectRange { start: 2u64, end: 2u64 }
+    assert m1.select_only[2u64] == SelectRange { start: 4u64, end: 6u64 }
+    assert m1.select_only[3u64] == SelectRange { start: 9u64, end: 9u64 }
+
+    // Canonical format -> parse lossless roundtrip
+    let canonical_uri: str = m1.to_uri()
+    assert parse_magnet(canonical_uri)? == m1
+
+    // 2. Hybrid Magnet URI with indexed xt.1 + xt.2 + pe + percent-encoded so
+    let h_uri: str = "MAGNET:?xt.1=urn%3Abtih%3Aaaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d&xt.2=urn:btmh:12202cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824&pe=203.0.113.5:51413&so=1%2C3%2D5"
+    let mh: MagnetUri = parse_magnet(h_uri)?
+    assert mh.is_hybrid()
+    assert mh.info_hash_v1 == .Some(InfoHashV1.from_raw_info("hello"))
+    assert mh.info_hash_v2 == .Some(InfoHashV2.from_raw_info("hello"))
+    assert mh.peers[0u64] == "203.0.113.5:51413"
+    assert mh.select_only.len() == 2u64
+    assert mh.select_only[1u64] == SelectRange { start: 3u64, end: 5u64 }
+    assert parse_magnet(format_magnet(mh))? == mh
+
+    // 3. Error paths
+    assert (try parse_magnet("")) == .Err(.EmptyInput)
+    assert (try parse_magnet("https://example.com")) == .Err(.InvalidMagnetScheme)
+    assert (try parse_magnet("magnet:?dn=NoHash")) == .Err(.MissingInfoHash)
+    assert (try parse_magnet("magnet:?xt=urn:btih:short")) is .Err(.InvalidExactTopic { .. })
+    assert (try parse_magnet("magnet:?xt=urn:btmh:12212cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")) is .Err(.InvalidExactTopic { .. })
+    assert (try parse_magnet("magnet:?xt=urn:btih:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d&xt=urn:btih:0000000000000000000000000000000000000000")) is .Err(.InvalidExactTopic { .. })
+    assert (try parse_magnet("magnet:?xt=urn:btih:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d&dn=bad%ZZ")) is .Err(.InvalidPercentEncoding { .. })
+    assert (try parse_magnet("magnet:?xt=urn:btih:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d&xl=abc")) is .Err(.InvalidMagnetParam { .. })
+    assert (try parse_magnet("magnet:?xt=urn:btih:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d&so=5-2")) is .Err(.InvalidMagnetParam { .. })
+}
+
+test "torrent: zero-byte single-file v1, v2, and hybrid roundtrips + magnet extra params" {
+    let empty_v1: Torrent = TorrentBuilder.single_file(.V1, "empty.bin", 16384u64, "").build()?
+    assert empty_v1.version() == .V1
+    assert empty_v1.info.total_length == 0u64
+    assert empty_v1.info.pieces_v1.is_empty()
+    assert parse_torrent(empty_v1.to_bencode_bytes().view_of())? == empty_v1
+
+    let empty_v2: Torrent = TorrentBuilder.single_file(.V2, "empty.bin", 16384u64, "").build()?
+    assert empty_v2.version() == .V2
+    assert empty_v2.info.total_length == 0u64
+    assert empty_v2.piece_layers.is_empty()
+    assert empty_v2.verify_file_merkle_v2(["empty.bin"], "")?
+    assert parse_torrent(empty_v2.to_bencode_bytes().view_of())? == empty_v2
+
+    let empty_hyb: Torrent = TorrentBuilder.single_file(.Hybrid, "empty.bin", 16384u64, "").build()?
+    assert empty_hyb.version() == .Hybrid
+    assert empty_hyb.info.total_length == 0u64
+    assert empty_hyb.info.info_hash_v1.is_some()
+    assert empty_hyb.info.info_hash_v2.is_some()
+    assert empty_hyb.verify_file_merkle_v2(["empty.bin"], "")?
+    assert parse_torrent(empty_hyb.to_bencode_bytes().view_of())? == empty_hyb
+
+    // Extra parameters in magnet URIs round-trip cleanly
+    let uri_extra: str = "magnet:?xt=urn:btih:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d&kt=open%20source&xs=https%3A%2F%2Fexample.org%2Ffile.torrent"
+    let me: MagnetUri = parse_magnet(uri_extra)?
+    assert me.extra_params.len() == 2u64
+    assert me.extra_params[0u64] == ("kt", "open source")
+    assert me.extra_params[1u64] == ("xs", "https://example.org/file.torrent")
+    assert parse_magnet(me.to_uri())? == me
+}

@@ -1,0 +1,119 @@
+/// Unified error types for Bencode (BEP-3), BitTorrent v1/v2/Hybrid metainfo (BEP-3/12/19/27/47/52),
+/// hash/Merkle operations (FIPS 180-4 / BEP-52), and Magnet URIs (BEP-9/52/53).
+namespace bencode_torrent
+
+/// Errors returned while decoding, validating, building, or verifying Bencode, `.torrent`, or Magnet URIs.
+@derive(Copy, Eq, Show)
+pub enum TorrentError {
+    /// Input slice or string is empty.
+    EmptyInput,
+    /// Unexpected end of input at byte offset `at`.
+    UnexpectedEof { pub at: u64 },
+    /// Unexpected byte `byte` encountered at offset `at`.
+    UnexpectedByte { pub byte: u8, pub at: u64 },
+    /// Malformed Bencode integer syntax at byte offset `at`.
+    InvalidInteger { pub at: u64 },
+    /// Forbidden leading zero in Bencode integer or byte-string length prefix at byte offset `at`.
+    LeadingZero { pub at: u64 },
+    /// Forbidden negative zero (`i-0e`) at byte offset `at`.
+    NegativeZero { pub at: u64 },
+    /// Integer or length prefix exceeded valid numeric bounds at byte offset `at`.
+    IntegerOverflow { pub at: u64 },
+    /// Invalid or malformed byte-string length prefix at byte offset `at`.
+    InvalidLength { pub at: u64 },
+    /// Bencode dictionary key was not a byte string at byte offset `at`.
+    NonStringDictKey { pub at: u64 },
+    /// Bencode dictionary keys were not in strict raw-byte lexicographical order at byte offset `at`.
+    UnsortedDictKeys { pub at: u64 },
+    /// Duplicate Bencode dictionary key encountered at byte offset `at`.
+    DuplicateDictKey { pub at: u64 },
+    /// Container nesting exceeded configured `max_depth` at byte offset `at`.
+    MaxDepthExceeded { pub depth: u64, pub at: u64 },
+    /// Unexpected trailing data remained after a complete top-level Bencode value at byte offset `at`.
+    TrailingData { pub at: u64 },
+    /// Expected a Bencode dictionary for the `.torrent` root or `info` section.
+    NotADict,
+    /// Required `.torrent` metainfo field is missing.
+    MissingField,
+    /// `.torrent` metainfo field had an unexpected Bencode value type.
+    InvalidFieldType,
+    /// Invalid UTF-8 bytes encountered where UTF-8 text is required at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Invalid `piece length` (must be `> 0`, and a power of two `>= 16384` for BEP-52 v2/Hybrid).
+    InvalidPieceLength { pub value: i64 },
+    /// Invalid v1 `pieces` byte string length (must be a non-zero multiple of 20 bytes).
+    InvalidPiecesLength { pub length: u64 },
+    /// Unsupported BEP-52 `meta version` (expected `2`).
+    InvalidMetaVersion { pub version: i64 },
+    /// Malformed BEP-52 `file tree` structure or leaf metadata.
+    InvalidFileTree,
+    /// Malformed or inconsistent BEP-52 `piece layers` dictionary.
+    InvalidPieceLayers,
+    /// Invalid file or directory path component (empty, `.`, `..`, `/`, `\`, or NUL).
+    InvalidPath,
+    /// Negative file length value.
+    InvalidFileLength { pub value: i64 },
+    /// Metainfo is missing both valid v1 and valid v2 fields.
+    UnsupportedVersion,
+    /// Hybrid torrent has inconsistent v1 and v2 metadata.
+    InconsistentHybrid,
+    /// Hash byte slice or encoded string has an unexpected length.
+    InvalidHashLength { pub expected: u64, pub found: u64 },
+    /// Invalid hex or base32 digit while decoding an InfoHash at byte offset `at`.
+    InvalidHashEncoding { pub at: u64 },
+    /// Magnet URI does not begin with the `magnet:?` scheme.
+    InvalidMagnetScheme,
+    /// Magnet URI contains neither a valid `btih` nor `btmh` exact topic (`xt`).
+    MissingInfoHash,
+    /// Malformed or conflicting `xt` exact topic in Magnet URI at byte offset `at`.
+    InvalidExactTopic { pub at: u64 },
+    /// Malformed RFC 3986 `%XX` percent-encoding at byte offset `at`.
+    InvalidPercentEncoding { pub at: u64 },
+    /// Malformed Magnet URI query parameter at byte offset `at`.
+    InvalidMagnetParam { pub at: u64 },
+    /// Requested piece index is outside the torrent's piece count.
+    PieceIndexOutOfRange { pub index: u64, pub count: u64 },
+    /// Builder cannot create a torrent with no files or an empty name.
+    EmptyTorrent,
+}
+
+/// Format a `TorrentError` into a human-readable diagnostic string.
+pub fn TorrentError.format(e: TorrentError) -> str {
+    match e {
+        .EmptyInput => "input is empty",
+        .UnexpectedEof { at } => "unexpected end of input at byte offset ${at}",
+        .UnexpectedByte { byte, at } => "unexpected byte 0x${std.enc.hex_str([byte])} at byte offset ${at}",
+        .InvalidInteger { at } => "invalid Bencode integer at byte offset ${at}",
+        .LeadingZero { at } => "forbidden leading zero at byte offset ${at}",
+        .NegativeZero { at } => "forbidden negative zero (i-0e) at byte offset ${at}",
+        .IntegerOverflow { at } => "integer overflow at byte offset ${at}",
+        .InvalidLength { at } => "invalid Bencode byte-string length at byte offset ${at}",
+        .NonStringDictKey { at } => "Bencode dictionary key must be a byte string at byte offset ${at}",
+        .UnsortedDictKeys { at } => "Bencode dictionary keys are not in strict raw-byte lexicographical order at byte offset ${at}",
+        .DuplicateDictKey { at } => "duplicate Bencode dictionary key at byte offset ${at}",
+        .MaxDepthExceeded { depth, at } => "Bencode nesting depth ${depth} exceeded limit at byte offset ${at}",
+        .TrailingData { at } => "unexpected trailing data at byte offset ${at}",
+        .NotADict => "expected a Bencode dictionary",
+        .MissingField => "required torrent metainfo field is missing",
+        .InvalidFieldType => "torrent metainfo field has an invalid Bencode type",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+        .InvalidPieceLength { value } => "invalid piece length ${value}",
+        .InvalidPiecesLength { length } => "invalid v1 pieces byte length ${length} (must be a multiple of 20)",
+        .InvalidMetaVersion { version } => "unsupported BEP-52 meta version ${version} (expected 2)",
+        .InvalidFileTree => "invalid BEP-52 file tree structure",
+        .InvalidPieceLayers => "invalid BEP-52 piece layers dictionary",
+        .InvalidPath => "invalid file or directory path component",
+        .InvalidFileLength { value } => "invalid negative file length ${value}",
+        .UnsupportedVersion => "torrent metainfo contains neither valid v1 nor valid v2 fields",
+        .InconsistentHybrid => "hybrid torrent v1 and v2 metadata are inconsistent",
+        .InvalidHashLength { expected, found } => "invalid hash length: expected ${expected}, found ${found}",
+        .InvalidHashEncoding { at } => "invalid hex or base32 character in hash at byte offset ${at}",
+        .InvalidMagnetScheme => "magnet URI must start with 'magnet:?'",
+        .MissingInfoHash => "magnet URI must contain at least one valid btih or btmh exact topic (xt)",
+        .InvalidExactTopic { at } => "invalid or conflicting magnet exact topic (xt) at byte offset ${at}",
+        .InvalidPercentEncoding { at } => "invalid percent-encoding escape at byte offset ${at}",
+        .InvalidMagnetParam { at } => "invalid magnet URI query parameter at byte offset ${at}",
+        .PieceIndexOutOfRange { index, count } => "piece index ${index} out of range for ${count} pieces",
+        .EmptyTorrent => "cannot build a torrent without a valid name and at least one file",
+    }
+}

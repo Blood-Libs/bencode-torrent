@@ -1,0 +1,145 @@
+/// Official NIST FIPS 180-4 SHA-1 and SHA-256 test vectors, InfoHash v1/v2 hex & RFC 4648 base32
+/// conversions, and BEP-52 16 KiB Merkle tree proofs across block and piece boundaries.
+namespace bencode_torrent
+
+test "hash: official NIST FIPS 180-4 SHA-1 test vectors" {
+    assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    assert sha1_hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+        == "a49b2446a02c645bf419f995b67091253a04a259"
+
+    // Streaming Sha1 matches one-shot sha1 across multi-block boundary (1000 'a' bytes)
+    let buf: Vec<u8> = Vec.filled<u8>(1000u64, 97u8)
+    let one_shot: [u8; 20] = sha1(buf.view_of())
+    let s: std.crypto.Sha1 = std.crypto.Sha1.new()
+    s.update(buf.view_of()[0u64..137u64])
+    s.update(buf.view_of()[137u64..700u64])
+    s.update(buf.view_of()[700u64..1000u64])
+    assert s.finish() == one_shot
+    assert std.enc.hex_str(one_shot) == "291e9a6c66994949b57ba5e650361e98fc36b1ba"
+}
+
+test "hash: official NIST FIPS 180-4 SHA-256 test vectors" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    assert sha256_hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+        == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+
+    // Multi-block 1000 'a' bytes
+    let buf: Vec<u8> = Vec.filled<u8>(1000u64, 97u8)
+    assert sha256_hex(buf.view_of()) == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+}
+
+test "hash: InfoHashV1 hex/base32 and InfoHashV2 hex/truncated conversions" {
+    let hex_v1: str = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+    let h1: InfoHashV1 = InfoHashV1.from_hex(hex_v1)?
+    assert h1 == InfoHashV1.from_raw_info("hello")
+    assert h1.to_hex() == hex_v1
+
+    // Uppercase hex & round-trip RFC 4648 base32 (both upper and lower case accepted)
+    assert InfoHashV1.from_hex("AAF4C61DDCC5E8A2DABEDE0F3B482CD9AEA9434D")? == h1
+    let b32: str = h1.to_base32()
+    assert b32.len() == 32u64
+    assert b32 == "VL2MMHO4YXUKFWV63YHTWSBM3GXKSQ2N"
+    assert InfoHashV1.from_base32(b32)? == h1
+    assert InfoHashV1.from_base32("vl2mmho4yxukfwv63yhtwsbm3gxksq2n")? == h1
+
+    // Error paths
+    assert (try InfoHashV1.from_hex("abcd")) == .Err(.InvalidHashLength { expected: 40u64, found: 4u64 })
+    assert (try InfoHashV1.from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")) == .Err(.InvalidHashEncoding { at: 0u64 })
+    assert (try InfoHashV1.from_base32("INVALID1890")) == .Err(.InvalidHashLength { expected: 32u64, found: 11u64 })
+    assert (try InfoHashV1.from_base32("0189AAAAAAAAAAAAAAAAAAAAAAAAAAAA")) == .Err(.InvalidHashEncoding { at: 0u64 })
+
+    // InfoHashV2 + BEP-52 20-byte truncated ID
+    let hex_v2: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    let h2: InfoHashV2 = InfoHashV2.from_hex(hex_v2)?
+    assert h2 == InfoHashV2.from_raw_info("hello")
+    assert h2.to_hex() == hex_v2
+    assert h2.to_truncated_v1().to_hex() == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c"
+}
+
+test "merkle: BEP-52 16 KiB Merkle tree across empty, single-block, 2-block, 3-block, and 9-block multi-piece files" {
+    // 0-byte file -> None pieces root, empty piece layer
+    let r0: FileMerkleResult = merkle_file_hashes("", 16384u64)?
+    assert r0.pieces_root.is_none()
+    assert r0.piece_layer.is_empty()
+    assert merkle_pieces_root("").is_none()
+
+    // Single partial block (3 bytes "abc") -> pieces root == SHA-256("abc") regardless of piece_length
+    let r_abc: FileMerkleResult = merkle_file_hashes("abc", 65536u64)?
+    assert r_abc.pieces_root == .Some(sha256("abc"))
+    assert r_abc.piece_layer.is_empty()
+
+    // Exact 16 KiB block -> pieces root == SHA-256(block), empty piece layer
+    let b16k: Vec<u8> = Vec.filled<u8>(16384u64, 0x41u8)
+    let r16k: FileMerkleResult = merkle_file_hashes(b16k.view_of(), 16384u64)?
+    assert r16k.pieces_root == .Some(sha256(b16k.view_of()))
+    assert r16k.piece_layer.is_empty()
+
+    // 3 blocks (32768 + 100 = 32868 bytes) -> manual proof against BEP-52 zero-hash leaf padding
+    let data3: Vec<u8> = Vec.with_capacity<u8>(32868u64)
+    for _: u64 in 0u64..16384u64 { data3.push(1u8) }
+    for _: u64 in 0u64..16384u64 { data3.push(2u8) }
+    for _: u64 in 0u64..100u64 { data3.push(3u8) }
+    let h0: [u8; 32] = sha256(data3.view_of()[0u64..16384u64])
+    let h1: [u8; 32] = sha256(data3.view_of()[16384u64..32768u64])
+    let h2: [u8; 32] = sha256(data3.view_of()[32768u64..32868u64])
+    let p01: [u8; 32] = sha256_pair(h0, h1)
+    let p2z: [u8; 32] = sha256_pair(h2, ZERO_HASH_32)
+    let expected_root3: [u8; 32] = sha256_pair(p01, p2z)
+
+    // With piece_length = 16 KiB: piece layer has 3 hashes [h0, h1, h2]
+    let r3_16k: FileMerkleResult = merkle_file_hashes(data3.view_of(), 16384u64)?
+    assert r3_16k.pieces_root == .Some(expected_root3)
+    assert r3_16k.piece_layer.len() == 3u64
+    assert r3_16k.piece_layer[0u64] == h0
+    assert r3_16k.piece_layer[1u64] == h1
+    assert r3_16k.piece_layer[2u64] == h2
+    assert verify_merkle_piece_layer(expected_root3, r3_16k.piece_layer.view_of(), 16384u64)
+
+    // With piece_length = 32 KiB: piece layer has 2 hashes [p01, p2z]
+    let r3_32k: FileMerkleResult = merkle_file_hashes(data3.view_of(), 32768u64)?
+    assert r3_32k.pieces_root == .Some(expected_root3)
+    assert r3_32k.piece_layer.len() == 2u64
+    assert r3_32k.piece_layer[0u64] == p01
+    assert r3_32k.piece_layer[1u64] == p2z
+    assert verify_merkle_piece_layer(expected_root3, r3_32k.piece_layer.view_of(), 32768u64)
+
+    // With piece_length = 64 KiB (>= 32868): pieces root is STILL identical, piece layer omitted!
+    let r3_64k: FileMerkleResult = merkle_file_hashes(data3.view_of(), 65536u64)?
+    assert r3_64k.pieces_root == .Some(expected_root3)
+    assert r3_64k.piece_layer.is_empty()
+
+    // Non-power-of-two piece count (9 blocks = 131073 bytes, piece_length = 64 KiB = 4 blocks/piece -> 3 pieces)
+    // Proves BEP-52 subtree zero-padding at height 2 (`merkle_zero_subtree_hash(2)` != `ZERO_HASH_32`)!
+    let data9: Vec<u8> = Vec.with_capacity<u8>(131073u64)
+    for i: u64 in 0u64..131073u64 {
+        data9.push(((i * 31u64 + 7u64) & 255u64).to_u8())
+    }
+    let r9: FileMerkleResult = merkle_file_hashes(data9.view_of(), 65536u64)?
+    let .Some(root9) = r9.pieces_root else { assert false; return }
+    assert r9.piece_layer.len() == 3u64
+    assert verify_merkle_piece_layer(root9, r9.piece_layer.view_of(), 65536u64)
+
+    // Explicit check that padding piece 3 is `merkle_zero_subtree_hash(2)`, NOT raw zeros!
+    let z2: [u8; 32] = merkle_zero_subtree_hash(2u64)
+    assert z2 != ZERO_HASH_32
+    let manual_root9: [u8; 32] = sha256_pair(
+        sha256_pair(r9.piece_layer[0u64], r9.piece_layer[1u64]),
+        sha256_pair(r9.piece_layer[2u64], z2),
+    )
+    assert root9 == manual_root9
+
+    // Tampering a single bit in piece_layer fails verification
+    let bad_layer: Vec<[u8; 32]> = r9.piece_layer.clone()
+    bad_layer[1u64][0u64] = bad_layer[1u64][0u64] ^ 1u8
+    assert !verify_merkle_piece_layer(root9, bad_layer.view_of(), 65536u64)
+
+    // Invalid piece lengths rejected
+    assert (try merkle_file_hashes("abc", 8192u64)) is .Err(.InvalidPieceLength { .. })
+    assert (try merkle_file_hashes("abc", 24576u64)) is .Err(.InvalidPieceLength { .. })
+}

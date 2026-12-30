@@ -1,0 +1,9 @@
+/// Pure Blood BitTorrent Bencode (BEP-3), .torrent Metainfo v1/v2/Hybrid (BEP-3/12/19/27/47/52),
+/// FIPS 180-4 SHA-1/SHA-256 & BEP-52 16 KiB Merkle Trees, and Magnet URI (BEP-9/52/53) library.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "bencode_torrent"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

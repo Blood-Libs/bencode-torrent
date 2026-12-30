@@ -1,0 +1,368 @@
+/// FIPS 180-4 SHA-1 / SHA-256 digests, BitTorrent v1/v2 InfoHashes (hex & RFC 4648 base32),
+/// and BEP-52 SHA-256 16 KiB Merkle tree computation and verification.
+namespace bencode_torrent
+
+/// BEP-52 leaf block size: 16 KiB (`16384` bytes).
+pub const MERKLE_BLOCK_SIZE: u64 = 16384u64
+
+/// 32 zero bytes used as the BEP-52 leaf-layer padding hash.
+pub const ZERO_HASH_32: [u8; 32] = [0u8; 32]
+
+/// Compute the FIPS 180-4 SHA-1 digest (20 bytes) of `data`.
+pub fn sha1(data: [u8]) -> [u8; 20] {
+    std.crypto.sha1(data)
+}
+
+/// Compute the lowercase 40-character hex FIPS 180-4 SHA-1 digest of `data`.
+pub fn sha1_hex(data: [u8]) -> str {
+    let d: [u8; 20] = std.crypto.sha1(data)
+    std.enc.hex_str(d)
+}
+
+/// Compute the FIPS 180-4 SHA-256 digest (32 bytes) of `data`.
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+/// Compute the lowercase 64-character hex FIPS 180-4 SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let d: [u8; 32] = std.crypto.sha256(data)
+    std.enc.hex_str(d)
+}
+
+/// Compute `SHA-256(left || right)` for two 32-byte Merkle tree child hashes.
+pub fn sha256_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let buf: [u8; 64] = [0u8; 64]
+    for i: u64 in 0u64..32u64 {
+        buf[i] = left[i]
+        buf[32u64 + i] = right[i]
+    }
+    std.crypto.sha256(buf)
+}
+
+/// Return `true` when `n` is a power of two (`n > 0 && (n & (n - 1)) == 0`).
+pub fn is_power_of_two(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+/// Return the smallest power of two `>= n` (returns `1` for `n == 0`).
+pub fn next_power_of_two(n: u64) -> u64 {
+    if n <= 1u64 { return 1u64 }
+    let p: u64 = 1u64
+    while p < n {
+        p = p << 1u64
+    }
+    p
+}
+
+/// Return `floor(log2(n))` for `n >= 1` (`0` for `n <= 1`).
+pub fn log2_pow2(n: u64) -> u64 {
+    let v: u64 = n
+    let k: u64 = 0u64
+    while v > 1u64 {
+        v = v >> 1u64
+        k += 1u64
+    }
+    k
+}
+
+/// Compute the BEP-52 zero-padded subtree hash at tree height `height`:
+/// `height == 0` -> `[0u8; 32]`, `height == h` -> `SHA-256(zero(h-1) || zero(h-1))`.
+pub fn merkle_zero_subtree_hash(height: u64) -> [u8; 32] {
+    let cur: [u8; 32] = ZERO_HASH_32
+    for _: u64 in 0u64..height {
+        cur = sha256_pair(cur, cur)
+    }
+    cur
+}
+
+/// Compute the BEP-52 Merkle root of `hashes` at `layer_height` (`0` for 16 KiB leaf blocks,
+/// `log2(piece_length / 16384)` for piece-layer hashes).
+/// Pads to the next power of two using `merkle_zero_subtree_hash(layer_height)`.
+/// Returns `ZERO_HASH_32` if `hashes` is empty.
+pub fn merkle_root_from_layer(hashes: [[u8; 32]], layer_height: u64) -> [u8; 32] {
+    let count: u64 = hashes.len()
+    if count == 0u64 { return ZERO_HASH_32 }
+    if count == 1u64 { return hashes[0u64] }
+
+    let width: u64 = next_power_of_two(count)
+    let pad: [u8; 32] = merkle_zero_subtree_hash(layer_height)
+    let level: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(width)
+    for i: u64 in 0u64..count {
+        level.push(hashes[i])
+    }
+    for _: u64 in count..width {
+        level.push(pad)
+    }
+
+    while level.len() > 1u64 {
+        let half: u64 = level.len() >> 1u64
+        let next: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(half)
+        for i: u64 in 0u64..half {
+            next.push(sha256_pair(level[i * 2u64], level[i * 2u64 + 1u64]))
+        }
+        level = move next
+    }
+    level[0u64]
+}
+
+/// Result of computing a BEP-52 SHA-256 Merkle tree for a single file's bytes.
+@derive(Eq)
+pub struct FileMerkleResult {
+    /// 32-byte `pieces root` (`None` iff `file_data.is_empty()`).
+    pub pieces_root: Option<[u8; 32]>,
+    /// Piece-layer 32-byte SHA-256 hashes (populated iff `file_data.len() > piece_length`).
+    pub piece_layer: Vec<[u8; 32]>,
+}
+
+/// Compute the BEP-52 `pieces root` and `piece layer` for `data` with the given `piece_length`.
+/// `piece_length` must be a power of two `>= 16384` (BEP-52).
+pub fn merkle_file_hashes(data: [u8], piece_length: u64) -> FileMerkleResult fails { TorrentError } {
+    if piece_length < MERKLE_BLOCK_SIZE || !is_power_of_two(piece_length) {
+        fail .InvalidPieceLength { value: piece_length.to_i64() }
+    }
+    let total: u64 = data.len()
+    if total == 0u64 {
+        return FileMerkleResult {
+            pieces_root: .None,
+            piece_layer: Vec.new<[u8; 32]>(),
+        }
+    }
+
+    // Hash every 16 KiB block (the final partial block is NOT zero-padded before hashing).
+    let num_blocks: u64 = (total + MERKLE_BLOCK_SIZE - 1u64) / MERKLE_BLOCK_SIZE
+    let blocks_per_piece: u64 = piece_length / MERKLE_BLOCK_SIZE
+    let piece_layer_height: u64 = log2_pow2(blocks_per_piece)
+
+    let leaf_width: u64 = next_power_of_two(num_blocks)
+    let level: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(leaf_width)
+    let offset: u64 = 0u64
+    while offset < total {
+        let end: u64 = if offset + MERKLE_BLOCK_SIZE < total {
+            offset + MERKLE_BLOCK_SIZE
+        } else {
+            total
+        }
+        level.push(std.crypto.sha256(data[offset..end]))
+        offset = end
+    }
+    for _: u64 in num_blocks..leaf_width {
+        level.push(ZERO_HASH_32)
+    }
+
+    let need_piece_layer: bool = total > piece_length
+    let num_pieces: u64 = (total + piece_length - 1u64) / piece_length
+    let piece_layer: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    let cur_height: u64 = 0u64
+
+    if need_piece_layer && piece_layer_height == 0u64 {
+        for i: u64 in 0u64..num_pieces {
+            piece_layer.push(level[i])
+        }
+    }
+
+    while level.len() > 1u64 {
+        let half: u64 = level.len() >> 1u64
+        let next: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(half)
+        for i: u64 in 0u64..half {
+            next.push(sha256_pair(level[i * 2u64], level[i * 2u64 + 1u64]))
+        }
+        level = move next
+        cur_height += 1u64
+        if need_piece_layer && cur_height == piece_layer_height {
+            for i: u64 in 0u64..num_pieces {
+                piece_layer.push(level[i])
+            }
+        }
+    }
+
+    FileMerkleResult {
+        pieces_root: .Some(level[0u64]),
+        piece_layer,
+    }
+}
+
+/// Compute only the BEP-52 `pieces root` for non-empty `data` (`None` for empty files).
+pub fn merkle_pieces_root(data: [u8]) -> Option<[u8; 32]> {
+    let total: u64 = data.len()
+    if total == 0u64 { return .None }
+    let num_blocks: u64 = (total + MERKLE_BLOCK_SIZE - 1u64) / MERKLE_BLOCK_SIZE
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(num_blocks)
+    let offset: u64 = 0u64
+    while offset < total {
+        let end: u64 = if offset + MERKLE_BLOCK_SIZE < total {
+            offset + MERKLE_BLOCK_SIZE
+        } else {
+            total
+        }
+        leaves.push(std.crypto.sha256(data[offset..end]))
+        offset = end
+    }
+    .Some(merkle_root_from_layer(leaves, 0u64))
+}
+
+/// Verify that a BEP-52 `piece_layer` (32-byte hashes at `piece_length` granularity)
+/// hashes up to the expected `pieces_root`.
+pub fn verify_merkle_piece_layer(
+    pieces_root: [u8; 32],
+    piece_layer: [[u8; 32]],
+    piece_length: u64,
+) -> bool {
+    if piece_length < MERKLE_BLOCK_SIZE || !is_power_of_two(piece_length) {
+        return false
+    }
+    if piece_layer.is_empty() { return false }
+    let height: u64 = log2_pow2(piece_length / MERKLE_BLOCK_SIZE)
+    let computed: [u8; 32] = merkle_root_from_layer(piece_layer, height)
+    computed == pieces_root
+}
+
+// --- InfoHash v1 (20-byte SHA-1) & v2 (32-byte SHA-256) ---
+
+/// Case-insensitive RFC 4648 base32 decode value (`0..=31`), or `255` for invalid bytes.
+priv fn base32_char_val(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b - 65u8
+    } else if b >= 97u8 && b <= 122u8 {
+        b - 97u8
+    } else if b >= 50u8 && b <= 55u8 {
+        (b - 50u8) + 26u8
+    } else {
+        255u8
+    }
+}
+
+/// Decode exactly `out.len()` bytes from a `2 * out.len()`-character case-insensitive hex slice.
+priv fn decode_hex_exact(s: [u8], mut out: [u8]) fails { TorrentError } {
+    let expected: u64 = out.len() * 2u64
+    if s.len() != expected {
+        fail .InvalidHashLength { expected, found: s.len() }
+    }
+    for i: u64 in 0u64..out.len() {
+        let hi: u8 = std.enc.HEX_VALUES[s[i * 2u64].to_u64()]
+        if hi >= 16u8 { fail .InvalidHashEncoding { at: i * 2u64 } }
+        let lo: u8 = std.enc.HEX_VALUES[s[i * 2u64 + 1u64].to_u64()]
+        if lo >= 16u8 { fail .InvalidHashEncoding { at: i * 2u64 + 1u64 } }
+        out[i] = (hi << 4u8) | lo
+    }
+}
+
+/// BitTorrent v1 20-byte SHA-1 InfoHash (BEP-3 / BEP-9).
+@derive(Copy, Eq, Show)
+pub struct InfoHashV1 {
+    pub bytes: [u8; 20],
+}
+
+/// Construct an `InfoHashV1` from a 20-byte slice.
+pub fn InfoHashV1.from_bytes(bs: [u8]) -> InfoHashV1 fails { TorrentError } {
+    if bs.len() != 20u64 {
+        fail .InvalidHashLength { expected: 20u64, found: bs.len() }
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i: u64 in 0u64..20u64 {
+        out[i] = bs[i]
+    }
+    InfoHashV1 { bytes: out }
+}
+
+/// Compute `InfoHashV1` directly from the raw Bencode bytes of the `info` dictionary.
+pub fn InfoHashV1.from_raw_info(raw_info: [u8]) -> InfoHashV1 {
+    InfoHashV1 { bytes: std.crypto.sha1(raw_info) }
+}
+
+/// Parse a 40-character case-insensitive hexadecimal v1 InfoHash.
+pub fn InfoHashV1.from_hex(hex: str) -> InfoHashV1 fails { TorrentError } {
+    let out: [u8; 20] = [0u8; 20]
+    decode_hex_exact(hex, mut out)?
+    InfoHashV1 { bytes: out }
+}
+
+/// Parse a 32-character case-insensitive RFC 4648 base32 v1 InfoHash (used in BEP-9 magnets).
+pub fn InfoHashV1.from_base32(b32: str) -> InfoHashV1 fails { TorrentError } {
+    let n: u64 = b32.len()
+    if n != 32u64 {
+        fail .InvalidHashLength { expected: 32u64, found: n }
+    }
+    let out: [u8; 20] = [0u8; 20]
+    // 4 groups of 8 base32 characters -> 4 groups of 5 bytes = 20 bytes.
+    for g: u64 in 0u64..4u64 {
+        let base_in: u64 = g * 8u64
+        let base_out: u64 = g * 5u64
+        let v: [u8; 8] = [0u8; 8]
+        for j: u64 in 0u64..8u64 {
+            let d: u8 = base32_char_val(b32.byte(base_in + j))
+            if d == 255u8 { fail .InvalidHashEncoding { at: base_in + j } }
+            v[j] = d
+        }
+        out[base_out] = (v[0u64] << 3u8) | (v[1u64] >> 2u8)
+        out[base_out + 1u64] = ((v[1u64] & 3u8) << 6u8) | (v[2u64] << 1u8) | (v[3u64] >> 4u8)
+        out[base_out + 2u64] = ((v[3u64] & 15u8) << 4u8) | (v[4u64] >> 1u8)
+        out[base_out + 3u64] = ((v[4u64] & 1u8) << 7u8) | (v[5u64] << 2u8) | (v[6u64] >> 3u8)
+        out[base_out + 4u64] = ((v[6u64] & 7u8) << 5u8) | v[7u64]
+    }
+    InfoHashV1 { bytes: out }
+}
+
+/// Format `h` as a 40-character lowercase hexadecimal string.
+pub fn InfoHashV1.to_hex(h: InfoHashV1) -> str {
+    std.enc.hex_str(h.bytes)
+}
+
+/// Format `h` as a 32-character uppercase RFC 4648 base32 string (unpadded).
+pub fn InfoHashV1.to_base32(h: InfoHashV1) -> str {
+    std.enc.base32_str(h.bytes, .StandardNoPad)
+}
+
+/// Return the raw 20-byte digest array.
+pub fn InfoHashV1.as_bytes(h: InfoHashV1) -> [u8; 20] {
+    h.bytes
+}
+
+/// BitTorrent v2 32-byte SHA-256 InfoHash (BEP-52).
+@derive(Copy, Eq, Show)
+pub struct InfoHashV2 {
+    pub bytes: [u8; 32],
+}
+
+/// Construct an `InfoHashV2` from a 32-byte slice.
+pub fn InfoHashV2.from_bytes(bs: [u8]) -> InfoHashV2 fails { TorrentError } {
+    if bs.len() != 32u64 {
+        fail .InvalidHashLength { expected: 32u64, found: bs.len() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i: u64 in 0u64..32u64 {
+        out[i] = bs[i]
+    }
+    InfoHashV2 { bytes: out }
+}
+
+/// Compute `InfoHashV2` directly from the raw Bencode bytes of the `info` dictionary.
+pub fn InfoHashV2.from_raw_info(raw_info: [u8]) -> InfoHashV2 {
+    InfoHashV2 { bytes: std.crypto.sha256(raw_info) }
+}
+
+/// Parse a 64-character case-insensitive hexadecimal v2 InfoHash.
+pub fn InfoHashV2.from_hex(hex: str) -> InfoHashV2 fails { TorrentError } {
+    let out: [u8; 32] = [0u8; 32]
+    decode_hex_exact(hex, mut out)?
+    InfoHashV2 { bytes: out }
+}
+
+/// Format `h` as a 64-character lowercase hexadecimal string.
+pub fn InfoHashV2.to_hex(h: InfoHashV2) -> str {
+    std.enc.hex_str(h.bytes)
+}
+
+/// Truncate `h` to its first 20 bytes (BEP-52 truncated info-hash for trackers and DHT).
+pub fn InfoHashV2.to_truncated_v1(h: InfoHashV2) -> InfoHashV1 {
+    let out: [u8; 20] = [0u8; 20]
+    for i: u64 in 0u64..20u64 {
+        out[i] = h.bytes[i]
+    }
+    InfoHashV1 { bytes: out }
+}
+
+/// Return the raw 32-byte digest array.
+pub fn InfoHashV2.as_bytes(h: InfoHashV2) -> [u8; 32] {
+    h.bytes
+}

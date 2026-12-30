@@ -1,0 +1,673 @@
+/// Strict and canonical BEP-3 Bencode AST, decoder, zero-allocation iterative validator
+/// (`@budget(max_heap_allocs: 0)` up to depth 128), raw byte-span locator, and canonical encoder.
+namespace bencode_torrent
+
+/// Default maximum container nesting depth for Bencode decoding and validation.
+pub const DEFAULT_MAX_DEPTH: u64 = 128u64
+
+/// Maximum nesting depth supported by the zero-allocation stack validator.
+pub const MAX_VALIDATOR_DEPTH: u64 = 128u64
+
+/// Half-open byte span `[start, end)` within an input or output buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Length in bytes of a `ByteSpan`.
+pub fn ByteSpan.len(s: ByteSpan) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Configuration for Bencode decoding and validation.
+@derive(Copy, Eq, Show)
+pub struct DecodeOptions {
+    /// Maximum container nesting depth (`List` and `Dict`). Default: `128`.
+    pub max_depth: u64 = 128u64,
+    /// When `true` (BEP-3 canonical default), enforces strict raw-byte lexicographical key order
+    /// and rejects duplicate keys in dictionaries. When `false`, permits unsorted dictionary keys
+    /// found in legacy non-canonical `.torrent` files while still rejecting malformed syntax.
+    pub strict_canonical: bool = true,
+}
+
+/// Return default strict canonical `DecodeOptions` (`max_depth: 128`, `strict_canonical: true`).
+pub fn DecodeOptions.strict() -> DecodeOptions {
+    DecodeOptions { max_depth: DEFAULT_MAX_DEPTH, strict_canonical: true }
+}
+
+/// Return lenient `DecodeOptions` allowing unsorted dict keys (`max_depth: 128`, `strict_canonical: false`).
+pub fn DecodeOptions.lenient() -> DecodeOptions {
+    DecodeOptions { max_depth: DEFAULT_MAX_DEPTH, strict_canonical: false }
+}
+
+/// BEP-3 Bencode value AST preserving raw byte strings and raw byte dictionary keys.
+@derive(Eq, Show)
+pub enum Value {
+    /// Signed 64-bit integer (`i<n>e`).
+    Int(i64),
+    /// Arbitrary raw byte string (`<len>:<bytes>`).
+    Bytes(Vec<u8>),
+    /// Ordered sequence of Bencode values (`l<items>e`).
+    List(Vec<Value>),
+    /// Sequence of `(raw_key_bytes, value)` pairs (`d<k><v>...e`).
+    Dict(Vec<(Vec<u8>, Value)>),
+}
+
+/// Construct a `Value.Int`.
+pub fn Value.int(n: i64) -> Value {
+    .Int(n)
+}
+
+/// Construct a `Value.Bytes` by copying `bs`.
+pub fn Value.bytes(bs: [u8]) -> Value {
+    .Bytes(bs.to_vec())
+}
+
+/// Construct a `Value.Bytes` from the UTF-8 bytes of `s`.
+pub fn Value.str_bytes(s: str) -> Value {
+    .Bytes(std.bytes.of_str(s))
+}
+
+/// Construct a `Value.List`.
+pub fn Value.list(move items: Vec<Value>) -> Value {
+    .List(move items)
+}
+
+/// Construct a `Value.Dict`.
+pub fn Value.dict(move entries: Vec<(Vec<u8>, Value)>) -> Value {
+    .Dict(move entries)
+}
+
+/// Return `Some(n)` if `v` is `Value.Int(n)`.
+pub fn Value.as_int(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Return a borrowed `[u8]` slice if `v` is `Value.Bytes`.
+pub fn Value.as_bytes_view(v: Value) -> Option<[u8]> {
+    match v {
+        .Bytes(bs) => .Some(bs.view_of()),
+        _ => .None,
+    }
+}
+
+/// Decode a `Value.Bytes` as owned UTF-8 `str`, returning `None` if not bytes or invalid UTF-8.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Bytes(bs) => (try std.text.from_utf8_slice(bs.view_of())).ok(),
+        _ => .None,
+    }
+}
+
+/// Return `true` if `v` is `Value.Int`.
+pub fn Value.is_int(v: Value) -> bool { v is .Int(_) }
+
+/// Return `true` if `v` is `Value.Bytes`.
+pub fn Value.is_bytes(v: Value) -> bool { v is .Bytes(_) }
+
+/// Return `true` if `v` is `Value.List`.
+pub fn Value.is_list(v: Value) -> bool { v is .List(_) }
+
+/// Return `true` if `v` is `Value.Dict`.
+pub fn Value.is_dict(v: Value) -> bool { v is .Dict(_) }
+
+/// Look up a raw byte key in a `Value.Dict`, returning a borrowed view of its value.
+pub fn Value.dict_get_view(v: Value, key: [u8]) -> Option<view Value> {
+    match v {
+        .Dict(entries) => {
+            for i: u64 in 0u64..entries.len() {
+                if bytes_eq(entries[i].0.view_of(), key) {
+                    return .Some(entries[i].1)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Look up an ASCII/UTF-8 string key in a `Value.Dict`, returning a borrowed view of its value.
+pub fn Value.dict_get_str_view(v: Value, key: str) -> Option<view Value> {
+    v.dict_get_view(key)
+}
+
+// --- Zero-Allocation Byte Comparison & Primitive Token Scanners ---
+
+/// Return `true` if byte slices `a` and `b` are identical.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Compare two byte slices in raw unsigned lexicographical order (`-1`, `0`, `1`).
+pub fn cmp_raw_bytes(a: [u8], b: [u8]) -> i8 {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i: u64 in 0u64..min_len {
+        if a[i] < b[i] { return -1i8 }
+        if a[i] > b[i] { return 1i8 }
+    }
+    if a.len() < b.len() {
+        -1i8
+    } else if a.len() > b.len() {
+        1i8
+    } else {
+        0i8
+    }
+}
+
+/// Zero-allocation raw-byte lexicographical comparison of two sub-ranges inside `input`.
+priv fn cmp_input_ranges(input: [u8], s1: u64, l1: u64, s2: u64, l2: u64) -> i8 {
+    let min_len: u64 = if l1 < l2 { l1 } else { l2 }
+    for i: u64 in 0u64..min_len {
+        let b1: u8 = input[s1 + i]
+        let b2: u8 = input[s2 + i]
+        if b1 < b2 { return -1i8 }
+        if b1 > b2 { return 1i8 }
+    }
+    if l1 < l2 {
+        -1i8
+    } else if l1 > l2 {
+        1i8
+    } else {
+        0i8
+    }
+}
+
+/// Zero-allocation equality check between `input[s..s+l]` and `target`.
+priv fn input_range_eq(input: [u8], s: u64, l: u64, target: [u8]) -> bool {
+    if l != target.len() { return false }
+    for i: u64 in 0u64..l {
+        if input[s + i] != target[i] { return false }
+    }
+    true
+}
+
+/// Zero-allocation strict BEP-3 integer parser starting at `'i'` (`input[start]`).
+/// Rejects `i-0e`, leading zeros (`i00e`, `i03e`, `i-03e`), empty digits (`ie`, `i-e`),
+/// non-digits, missing `'e'`, and overflow outside `i64::MIN..=i64::MAX`.
+priv fn parse_int_at(input: [u8], start: u64) -> (i64, u64) fails { TorrentError } {
+    let n: u64 = input.len()
+    let pos: u64 = start + 1u64
+    if pos >= n { fail .UnexpectedEof { at: pos } }
+
+    let neg: bool = false
+    if input[pos] == 45u8 {
+        neg = true
+        pos += 1u64
+        if pos >= n { fail .UnexpectedEof { at: pos } }
+    }
+
+    let first: u8 = input[pos]
+    if first == 101u8 { fail .InvalidInteger { at: pos } }
+    if first < 48u8 || first > 57u8 { fail .InvalidInteger { at: pos } }
+
+    if first == 48u8 {
+        let after: u64 = pos + 1u64
+        if after >= n { fail .UnexpectedEof { at: n } }
+        let next_b: u8 = input[after]
+        if neg {
+            if next_b == 101u8 { fail .NegativeZero { at: start } }
+            if next_b >= 48u8 && next_b <= 57u8 { fail .LeadingZero { at: pos } }
+            fail .InvalidInteger { at: after }
+        }
+        if next_b == 101u8 {
+            return (0i64, after + 1u64)
+        }
+        if next_b >= 48u8 && next_b <= 57u8 { fail .LeadingZero { at: pos } }
+        fail .InvalidInteger { at: after }
+    }
+
+    // Non-zero first digit (`'1'..'9'`).
+    // i64::MIN magnitude is 2^63 = 9223372036854775808; i64::MAX is 9223372036854775807.
+    let max_mag: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let max_div10: u64 = max_mag / 10u64
+    let acc: u64 = 0u64
+
+    while pos < n {
+        let b: u8 = input[pos]
+        if b == 101u8 {
+            let val: i64 = if neg {
+                if acc == 9223372036854775808u64 {
+                    std.i64.MIN
+                } else {
+                    0i64 - acc.to_i64()
+                }
+            } else {
+                acc.to_i64()
+            }
+            return (val, pos + 1u64)
+        }
+        if b < 48u8 || b > 57u8 { fail .InvalidInteger { at: pos } }
+        let digit: u64 = (b - 48u8).to_u64()
+        if acc > max_div10 { fail .IntegerOverflow { at: pos } }
+        let scaled: u64 = acc * 10u64
+        if digit > max_mag - scaled { fail .IntegerOverflow { at: pos } }
+        acc = scaled + digit
+        pos += 1u64
+    }
+
+    fail .UnexpectedEof { at: n }
+}
+
+/// Zero-allocation strict BEP-3 byte-string scanner starting at the length prefix `input[start]`.
+/// Returns `(payload_start, payload_len, next_pos)`.
+/// Rejects leading zeros (`00:`, `03:abc`), negative/non-digit length, overflow, missing `:`, and EOF.
+priv fn parse_bytes_span_at(input: [u8], start: u64) -> (u64, u64, u64) fails { TorrentError } {
+    let n: u64 = input.len()
+    if start >= n { fail .UnexpectedEof { at: start } }
+
+    let first: u8 = input[start]
+    if first < 48u8 || first > 57u8 { fail .InvalidLength { at: start } }
+
+    if first == 48u8 {
+        let after: u64 = start + 1u64
+        if after >= n { fail .UnexpectedEof { at: n } }
+        let next_b: u8 = input[after]
+        if next_b == 58u8 {
+            return (after + 1u64, 0u64, after + 1u64)
+        }
+        if next_b >= 48u8 && next_b <= 57u8 { fail .LeadingZero { at: start } }
+        fail .InvalidLength { at: after }
+    }
+
+    let pos: u64 = start
+    let len: u64 = 0u64
+    while pos < n {
+        let b: u8 = input[pos]
+        if b == 58u8 {
+            let payload_start: u64 = pos + 1u64
+            if len > n - payload_start { fail .UnexpectedEof { at: n } }
+            return (payload_start, len, payload_start + len)
+        }
+        if b < 48u8 || b > 57u8 { fail .InvalidLength { at: pos } }
+        let digit: u64 = (b - 48u8).to_u64()
+        if len > (std.u64.MAX - digit) / 10u64 { fail .IntegerOverflow { at: pos } }
+        len = len * 10u64 + digit
+        pos += 1u64
+    }
+
+    fail .UnexpectedEof { at: n }
+}
+
+// --- Zero-Allocation Iterative Validator (Stack-Only, Max Depth 128) ---
+
+/// Validate a single BEP-3 Bencode value starting at `start` using zero heap allocations
+/// and a fixed 128-level stack. Returns the byte offset immediately after the value.
+pub fn validate_bencode_prefix_with_options(
+    input: [u8],
+    start: u64,
+    opts: DecodeOptions,
+) -> u64 fails { TorrentError } {
+    let n: u64 = input.len()
+    if n == 0u64 { fail .EmptyInput }
+    if start >= n { fail .UnexpectedEof { at: start } }
+
+    let effective_max: u64 = if opts.max_depth > MAX_VALIDATOR_DEPTH {
+        MAX_VALIDATOR_DEPTH
+    } else {
+        opts.max_depth
+    }
+
+    // Fixed stack frames: 0 = List, 1 = Dict expecting key or 'e', 2 = Dict expecting value.
+    let frame_kind: [u8; 128] = [0u8; 128]
+    let prev_k_start: [u64; 128] = [0u64; 128]
+    let prev_k_len: [u64; 128] = [0u64; 128]
+    let has_prev_k: [bool; 128] = [false; 128]
+
+    let depth: u64 = 0u64
+    let pos: u64 = start
+    let need_value: bool = true
+
+    while true {
+        if need_value {
+            if pos >= n { fail .UnexpectedEof { at: pos } }
+            let b: u8 = input[pos]
+            if b == 105u8 {
+                let (_, next_pos) = parse_int_at(input, pos)?
+                pos = next_pos
+                need_value = false
+            } else if b >= 48u8 && b <= 57u8 {
+                let (_, _, next_pos) = parse_bytes_span_at(input, pos)?
+                pos = next_pos
+                need_value = false
+            } else if b == 108u8 {
+                if depth >= effective_max {
+                    fail .MaxDepthExceeded { depth: depth + 1u64, at: pos }
+                }
+                frame_kind[depth] = 0u8
+                has_prev_k[depth] = false
+                depth += 1u64
+                pos += 1u64
+                need_value = false
+            } else if b == 100u8 {
+                if depth >= effective_max {
+                    fail .MaxDepthExceeded { depth: depth + 1u64, at: pos }
+                }
+                frame_kind[depth] = 1u8
+                has_prev_k[depth] = false
+                depth += 1u64
+                pos += 1u64
+                need_value = false
+            } else {
+                fail .UnexpectedByte { byte: b, at: pos }
+            }
+        } else {
+            if depth == 0u64 {
+                return pos
+            }
+            let top: u64 = depth - 1u64
+            if pos >= n { fail .UnexpectedEof { at: pos } }
+            let fk: u8 = frame_kind[top]
+            if fk == 0u8 {
+                if input[pos] == 101u8 {
+                    pos += 1u64
+                    depth -= 1u64
+                } else {
+                    need_value = true
+                }
+            } else if fk == 2u8 {
+                frame_kind[top] = 1u8
+            } else {
+                if input[pos] == 101u8 {
+                    pos += 1u64
+                    depth -= 1u64
+                } else {
+                    let kb: u8 = input[pos]
+                    if kb < 48u8 || kb > 57u8 {
+                        fail .NonStringDictKey { at: pos }
+                    }
+                    let key_tok_pos: u64 = pos
+                    let (ks, kl, next_pos) = parse_bytes_span_at(input, pos)?
+                    if opts.strict_canonical && has_prev_k[top] {
+                        let ord: i8 = cmp_input_ranges(input, prev_k_start[top], prev_k_len[top], ks, kl)
+                        if ord == 0i8 { fail .DuplicateDictKey { at: key_tok_pos } }
+                        if ord > 0i8 { fail .UnsortedDictKeys { at: key_tok_pos } }
+                    }
+                    prev_k_start[top] = ks
+                    prev_k_len[top] = kl
+                    has_prev_k[top] = true
+                    pos = next_pos
+                    frame_kind[top] = 2u8
+                    need_value = true
+                }
+            }
+        }
+    }
+
+    pos
+}
+
+/// Strictly validate an entire Bencode buffer with options (`0` heap allocations, stack-only up to depth 128).
+/// Rejects trailing bytes after the top-level value.
+pub fn validate_bencode_with_options(input: [u8], opts: DecodeOptions) fails { TorrentError } {
+    let end: u64 = validate_bencode_prefix_with_options(input, 0u64, opts)?
+    if end != input.len() {
+        fail .TrailingData { at: end }
+    }
+}
+
+/// Strictly validate an entire canonical BEP-3 Bencode buffer with zero heap allocations.
+pub fn validate_bencode(input: [u8]) fails { TorrentError } {
+    validate_bencode_with_options(input, DecodeOptions.strict())?
+}
+
+/// Return `true` iff `input` is a valid strict canonical BEP-3 Bencode document (zero heap allocations).
+pub fn is_valid_bencode(input: [u8]) -> bool {
+    (try validate_bencode(input)).is_ok()
+}
+
+/// Zero-allocation scanner that validates a top-level Bencode dictionary and returns the exact raw
+/// `[start, end)` byte span of the value associated with `target_key` (e.g., `"info"` for InfoHash).
+pub fn find_top_dict_value_span(
+    input: [u8],
+    target_key: [u8],
+    opts: DecodeOptions,
+) -> Option<ByteSpan> fails { TorrentError } {
+    let n: u64 = input.len()
+    if n == 0u64 { fail .EmptyInput }
+    if input[0u64] != 100u8 { fail .NotADict }
+    if opts.max_depth == 0u64 { fail .MaxDepthExceeded { depth: 1u64, at: 0u64 } }
+
+    let sub_opts: DecodeOptions = DecodeOptions {
+        max_depth: opts.max_depth - 1u64,
+        strict_canonical: opts.strict_canonical,
+    }
+
+    let pos: u64 = 1u64
+    let prev_ks: u64 = 0u64
+    let prev_kl: u64 = 0u64
+    let has_prev: bool = false
+    let found: Option<ByteSpan> = .None
+
+    while true {
+        if pos >= n { fail .UnexpectedEof { at: pos } }
+        if input[pos] == 101u8 {
+            pos += 1u64
+            break
+        }
+        let kb: u8 = input[pos]
+        if kb < 48u8 || kb > 57u8 { fail .NonStringDictKey { at: pos } }
+        let key_tok_pos: u64 = pos
+        let (ks, kl, val_start) = parse_bytes_span_at(input, pos)?
+        if opts.strict_canonical && has_prev {
+            let ord: i8 = cmp_input_ranges(input, prev_ks, prev_kl, ks, kl)
+            if ord == 0i8 { fail .DuplicateDictKey { at: key_tok_pos } }
+            if ord > 0i8 { fail .UnsortedDictKeys { at: key_tok_pos } }
+        }
+        prev_ks = ks
+        prev_kl = kl
+        has_prev = true
+
+        let val_end: u64 = validate_bencode_prefix_with_options(input, val_start, sub_opts)?
+        if found.is_none() && input_range_eq(input, ks, kl, target_key) {
+            found = .Some(ByteSpan { start: val_start, end: val_end })
+        }
+        pos = val_end
+    }
+
+    if pos != n { fail .TrailingData { at: pos } }
+    found
+}
+
+// --- Strict / Lenient Bencode Decoder ---
+
+priv fn decode_at(input: [u8], pos: u64, depth: u64, opts: DecodeOptions) -> (Value, u64) fails { TorrentError } {
+    let n: u64 = input.len()
+    if pos >= n { fail .UnexpectedEof { at: pos } }
+
+    let b: u8 = input[pos]
+    if b == 105u8 {
+        let (num, next_pos) = parse_int_at(input, pos)?
+        return (.Int(num), next_pos)
+    }
+    if b >= 48u8 && b <= 57u8 {
+        let (start, len, next_pos) = parse_bytes_span_at(input, pos)?
+        return (.Bytes(input[start..(start + len)].to_vec()), next_pos)
+    }
+    if b == 108u8 {
+        if depth >= opts.max_depth {
+            fail .MaxDepthExceeded { depth: depth + 1u64, at: pos }
+        }
+        let items: Vec<Value> = Vec.new<Value>()
+        let cur: u64 = pos + 1u64
+        while true {
+            if cur >= n { fail .UnexpectedEof { at: cur } }
+            if input[cur] == 101u8 {
+                return (.List(move items), cur + 1u64)
+            }
+            let (elem, next_cur) = decode_at(input, cur, depth + 1u64, opts)?
+            items.push(move elem)
+            cur = next_cur
+        }
+        return (.List(move items), cur)
+    }
+    if b == 100u8 {
+        if depth >= opts.max_depth {
+            fail .MaxDepthExceeded { depth: depth + 1u64, at: pos }
+        }
+        let entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+        let cur: u64 = pos + 1u64
+        let prev_ks: u64 = 0u64
+        let prev_kl: u64 = 0u64
+        let has_prev: bool = false
+        while true {
+            if cur >= n { fail .UnexpectedEof { at: cur } }
+            if input[cur] == 101u8 {
+                return (.Dict(move entries), cur + 1u64)
+            }
+            let kb: u8 = input[cur]
+            if kb < 48u8 || kb > 57u8 { fail .NonStringDictKey { at: cur } }
+            let key_tok_pos: u64 = cur
+            let (ks, kl, val_pos) = parse_bytes_span_at(input, cur)?
+            if opts.strict_canonical && has_prev {
+                let ord: i8 = cmp_input_ranges(input, prev_ks, prev_kl, ks, kl)
+                if ord == 0i8 { fail .DuplicateDictKey { at: key_tok_pos } }
+                if ord > 0i8 { fail .UnsortedDictKeys { at: key_tok_pos } }
+            }
+            prev_ks = ks
+            prev_kl = kl
+            has_prev = true
+            let key_vec: Vec<u8> = input[ks..(ks + kl)].to_vec()
+            let (val, next_cur) = decode_at(input, val_pos, depth + 1u64, opts)?
+            entries.push((move key_vec, move val))
+            cur = next_cur
+        }
+        return (.Dict(move entries), cur)
+    }
+
+    fail .UnexpectedByte { byte: b, at: pos }
+}
+
+/// Decode a single Bencode value prefix from `input` using `opts`, returning `(value, bytes_consumed)`.
+pub fn decode_prefix_with_options(input: [u8], opts: DecodeOptions) -> (Value, u64) fails { TorrentError } {
+    if input.is_empty() { fail .EmptyInput }
+    decode_at(input, 0u64, 0u64, opts)?
+}
+
+/// Decode a single strict canonical Bencode value prefix from `input`, returning `(value, bytes_consumed)`.
+pub fn decode_prefix(input: [u8]) -> (Value, u64) fails { TorrentError } {
+    decode_prefix_with_options(input, DecodeOptions.strict())?
+}
+
+/// Decode an entire Bencode buffer with `opts`, rejecting any trailing bytes.
+pub fn decode_with_options(input: [u8], opts: DecodeOptions) -> Value fails { TorrentError } {
+    let (val, consumed) = decode_prefix_with_options(input, opts)?
+    if consumed != input.len() {
+        fail .TrailingData { at: consumed }
+    }
+    val
+}
+
+/// Decode an entire strict canonical BEP-3 Bencode buffer (`max_depth: 128`, rejects trailing bytes).
+pub fn decode(input: [u8]) -> Value fails { TorrentError } {
+    decode_with_options(input, DecodeOptions.strict())?
+}
+
+// --- Canonical BEP-3 Bencode Encoder ---
+
+/// Return the sorted entry indices of `entries` in strict raw-byte lexicographical key order.
+priv fn sorted_dict_indices(entries: [(Vec<u8>, Value)]) -> Vec<u64> {
+    let count: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i: u64 in 0u64..count {
+        order.push(i)
+    }
+    // Stable insertion sort (fast for typical torrent dicts and small sizes, deterministic order).
+    let i: u64 = 1u64
+    while i < count {
+        let cur_idx: u64 = order[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let prev_idx: u64 = order[j - 1u64]
+            if cmp_raw_bytes(entries[prev_idx].0.view_of(), entries[cur_idx].0.view_of()) > 0i8 {
+                order[j] = prev_idx
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = cur_idx
+        i += 1u64
+    }
+    order
+}
+
+/// Append a raw Bencode byte string (`<len>:<bytes>`) into `out`.
+priv fn push_bencode_bytes(bs: [u8], mut out: std.bytes.Bytes) {
+    out.push_u64(bs.len())
+    out.push_byte(58u8)
+    out.push_bytes(bs)
+}
+
+/// Append canonical BEP-3 Bencode encoding of `val` into `out` (sorting dictionary keys by raw bytes).
+pub fn encode_into(val: Value, mut out: std.bytes.Bytes) {
+    match val {
+        .Int(n) => {
+            out.push_byte(105u8)
+            out.push_i64(n)
+            out.push_byte(101u8)
+        },
+        .Bytes(bs) => {
+            push_bencode_bytes(bs.view_of(), mut out)
+        },
+        .List(items) => {
+            out.push_byte(108u8)
+            for i: u64 in 0u64..items.len() {
+                encode_into(items[i], mut out)
+            }
+            out.push_byte(101u8)
+        },
+        .Dict(entries) => {
+            out.push_byte(100u8)
+            let order: Vec<u64> = sorted_dict_indices(entries.view_of())
+            for i: u64 in 0u64..order.len() {
+                let idx: u64 = order[i]
+                push_bencode_bytes(entries[idx].0.view_of(), mut out)
+                encode_into(entries[idx].1, mut out)
+            }
+            out.push_byte(101u8)
+        },
+    }
+}
+
+/// Encode `val` into canonical BEP-3 Bencode bytes.
+pub fn encode(val: Value) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_into(val, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `val` into canonical BEP-3 Bencode bytes and, if `val` is a dictionary containing `target_key`,
+/// also return the exact `[start, end)` `ByteSpan` of `target_key`'s encoded value in the output.
+pub fn encode_with_top_key_span(val: Value, target_key: [u8]) -> (Vec<u8>, Option<ByteSpan>) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let found: Option<ByteSpan> = .None
+    match val {
+        .Dict(entries) => {
+            out.push_byte(100u8)
+            let order: Vec<u64> = sorted_dict_indices(entries.view_of())
+            for i: u64 in 0u64..order.len() {
+                let idx: u64 = order[i]
+                push_bencode_bytes(entries[idx].0.view_of(), mut out)
+                let val_start: u64 = out.len()
+                encode_into(entries[idx].1, mut out)
+                let val_end: u64 = out.len()
+                if found.is_none() && bytes_eq(entries[idx].0.view_of(), target_key) {
+                    found = .Some(ByteSpan { start: val_start, end: val_end })
+                }
+            }
+            out.push_byte(101u8)
+        },
+        _ => {
+            encode_into(val, mut out)
+        },
+    }
+    (std.bytes.Bytes.into_vec(move out), found)
+}

@@ -1,0 +1,204 @@
+/// Comprehensive unit tests for BEP-3 Bencode decoding, strict/lenient validation,
+/// canonical encoding, raw byte-span extraction, and malformed input rejection.
+namespace bencode_torrent
+
+test "bencode: official BEP-3 integers, byte strings, lists, and dicts" {
+    assert decode("i0e")? == .Int(0i64)
+    assert decode("i42e")? == .Int(42i64)
+    assert decode("i-42e")? == .Int(-42i64)
+    assert decode("i9223372036854775807e")? == .Int(std.i64.MAX)
+    assert decode("i-9223372036854775808e")? == .Int(std.i64.MIN)
+
+    assert decode("0:")? == Value.bytes("")
+    assert decode("4:spam")? == Value.str_bytes("spam")
+    assert decode("le")? == .List(Vec.new<Value>())
+    assert decode("de")? == .Dict(Vec.new<(Vec<u8>, Value)>())
+
+    let list_val: Value = decode("l4:spam4:eggse")?
+    let expected_list: Vec<Value> = Vec.new<Value>()
+    expected_list.push(Value.str_bytes("spam"))
+    expected_list.push(Value.str_bytes("eggs"))
+    assert list_val == .List(move expected_list)
+
+    let dict_val: Value = decode("d3:cow3:moo4:spam4:eggse")?
+    assert dict_val.dict_get_str_view("cow") == .Some(Value.str_bytes("moo"))
+    assert dict_val.dict_get_str_view("spam") == .Some(Value.str_bytes("eggs"))
+    assert dict_val.dict_get_str_view("missing").is_none()
+
+    // Non-UTF-8 raw binary byte string and dict key preservation
+    let raw_bin: Vec<u8> = Vec.new<u8>()
+    raw_bin.push(100u8) // 'd'
+    raw_bin.push(49u8)  // '1'
+    raw_bin.push(58u8)  // ':'
+    raw_bin.push(0u8)   // key 0x00
+    raw_bin.push(105u8); raw_bin.push(49u8); raw_bin.push(101u8) // i1e
+    raw_bin.push(49u8)  // '1'
+    raw_bin.push(58u8)  // ':'
+    raw_bin.push(255u8) // key 0xFF
+    raw_bin.push(50u8); raw_bin.push(58u8); raw_bin.push(0u8); raw_bin.push(254u8) // 2:\x00\xfe
+    raw_bin.push(101u8) // 'e'
+
+    validate_bencode(raw_bin.view_of())?
+    let bin_dict: Value = decode(raw_bin.view_of())?
+    assert bin_dict.dict_get_view([0u8]) == .Some(.Int(1i64))
+    assert bin_dict.dict_get_view([255u8]) == .Some(Value.bytes([0u8, 254u8]))
+    assert encode(bin_dict) == raw_bin
+}
+
+test "bencode: canonical encoding sorts raw-byte dictionary keys deterministically" {
+    let entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+    entries.push(([255u8].to_vec(), .Int(4i64)))
+    entries.push((std.bytes.of_str("z"), .Int(3i64)))
+    entries.push((std.bytes.of_str("a"), .Int(1i64)))
+    entries.push(([0u8].to_vec(), .Int(0i64)))
+    entries.push((std.bytes.of_str("aa"), .Int(2i64)))
+
+    let encoded: Vec<u8> = encode(.Dict(move entries))
+    validate_bencode(encoded.view_of())?
+    let decoded: Value = decode(encoded.view_of())?
+    match decoded {
+        .Dict(ks) => {
+            assert ks.len() == 5u64
+            assert ks[0u64].0 == [0u8].to_vec()
+            assert ks[1u64].0 == std.bytes.of_str("a")
+            assert ks[2u64].0 == std.bytes.of_str("aa")
+            assert ks[3u64].0 == std.bytes.of_str("z")
+            assert ks[4u64].0 == [255u8].to_vec()
+        },
+        _ => assert false,
+    }
+    // Re-encoding a decoded canonical value is byte-identical.
+    assert encode(decoded) == encoded
+}
+
+test "bencode: strict rejection of leading zeros, negative zero, overflow, and syntax errors" {
+    assert (try decode("")) == .Err(.EmptyInput)
+    assert (try decode("i-0e")) == .Err(.NegativeZero { at: 0u64 })
+    assert (try decode("i00e")) == .Err(.LeadingZero { at: 1u64 })
+    assert (try decode("i01e")) == .Err(.LeadingZero { at: 1u64 })
+    assert (try decode("i03e")) == .Err(.LeadingZero { at: 1u64 })
+    assert (try decode("i-03e")) == .Err(.LeadingZero { at: 2u64 })
+    assert (try decode("ie")) == .Err(.InvalidInteger { at: 1u64 })
+    assert (try decode("i-e")) == .Err(.InvalidInteger { at: 2u64 })
+    assert (try decode("i+1e")) == .Err(.InvalidInteger { at: 1u64 })
+    assert (try decode("i12ae")) == .Err(.InvalidInteger { at: 3u64 })
+    assert (try decode("i42")) == .Err(.UnexpectedEof { at: 3u64 })
+
+    // i64 bounds overflow
+    assert (try decode("i9223372036854775808e")) == .Err(.IntegerOverflow { at: 19u64 })
+    assert (try decode("i-9223372036854775809e")) == .Err(.IntegerOverflow { at: 20u64 })
+    assert (try decode("i999999999999999999999999e")) is .Err(.IntegerOverflow { .. })
+
+    // Byte string length errors
+    assert (try decode("00:")) == .Err(.LeadingZero { at: 0u64 })
+    assert (try decode("01:a")) == .Err(.LeadingZero { at: 0u64 })
+    assert (try decode("03:abc")) == .Err(.LeadingZero { at: 0u64 })
+    assert (try decode("5:abc")) == .Err(.UnexpectedEof { at: 5u64 })
+    assert (try decode("10")) == .Err(.UnexpectedEof { at: 2u64 })
+    assert (try decode("999999999999999999999:a")) is .Err(.IntegerOverflow { .. })
+    assert (try decode("1a:x")) == .Err(.InvalidLength { at: 1u64 })
+
+    // Dict & list structural errors
+    assert (try decode("di1e1:ae")) == .Err(.NonStringDictKey { at: 1u64 })
+    assert (try decode("dle1:ae")) == .Err(.NonStringDictKey { at: 1u64 })
+    assert (try decode("d1:ae")) == .Err(.UnexpectedByte { byte: 101u8, at: 4u64 })
+    assert (try decode("d1:bi1e1:ai2ee")) == .Err(.UnsortedDictKeys { at: 7u64 })
+    assert (try decode("d2:abi1e1:ai2ee")) == .Err(.UnsortedDictKeys { at: 8u64 })
+    assert (try decode("d1:ai1e1:ai2ee")) == .Err(.DuplicateDictKey { at: 7u64 })
+    assert (try decode("l1:a")) == .Err(.UnexpectedEof { at: 4u64 })
+    assert (try decode("d1:a1:b")) == .Err(.UnexpectedEof { at: 7u64 })
+
+    // Trailing data rejected by decode/validate_bencode, accepted by decode_prefix
+    assert (try decode("i42eEXTRA")) == .Err(.TrailingData { at: 4u64 })
+    assert (try validate_bencode("i42eEXTRA")) == .Err(.TrailingData { at: 4u64 })
+    let (pv, consumed) = decode_prefix("i42eEXTRA")?
+    assert pv == .Int(42i64)
+    assert consumed == 4u64
+
+    // Lenient mode allows unsorted keys while preserving exact input order
+    let lenient_val: Value = decode_with_options("d1:bi1e1:ai2ee", DecodeOptions.lenient())?
+    assert lenient_val.dict_get_str_view("a") == .Some(.Int(2i64))
+    assert lenient_val.dict_get_str_view("b") == .Some(.Int(1i64))
+    validate_bencode_with_options("d1:bi1e1:ai2ee", DecodeOptions.lenient())?
+}
+
+test "bencode: nesting max_depth boundary (128 allowed, 129 rejected) in decoder and validator" {
+    // Build exactly 128 nested lists: lll...i7e...eee
+    let deep128: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _: u64 in 0u64..128u64 { deep128.push_byte(108u8) }
+    deep128.push_str("i7e")
+    for _: u64 in 0u64..128u64 { deep128.push_byte(101u8) }
+    let bs128: Vec<u8> = std.bytes.Bytes.into_vec(move deep128)
+
+    validate_bencode(bs128.view_of())?
+    let d128: Value = decode(bs128.view_of())?
+    assert encode(d128) == bs128
+
+    // Build 129 nested lists -> rejected by both validate_bencode and decode
+    let deep129: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _: u64 in 0u64..129u64 { deep129.push_byte(108u8) }
+    deep129.push_str("i7e")
+    for _: u64 in 0u64..129u64 { deep129.push_byte(101u8) }
+    let bs129: Vec<u8> = std.bytes.Bytes.into_vec(move deep129)
+
+    assert (try validate_bencode(bs129.view_of())) == .Err(.MaxDepthExceeded { depth: 129u64, at: 128u64 })
+    assert (try decode(bs129.view_of())) == .Err(.MaxDepthExceeded { depth: 129u64, at: 128u64 })
+
+    // Custom max_depth = 2
+    let opts2: DecodeOptions = DecodeOptions { max_depth: 2u64, strict_canonical: true }
+    validate_bencode_with_options("lli1eee", opts2)?
+    assert (try validate_bencode_with_options("llli1eeee", opts2)) == .Err(.MaxDepthExceeded { depth: 3u64, at: 2u64 })
+    assert (try decode_with_options("llli1eeee", opts2)) == .Err(.MaxDepthExceeded { depth: 3u64, at: 2u64 })
+}
+
+test "bencode: find_top_dict_value_span and encode_with_top_key_span match exact info slice" {
+    let raw: str = "d8:announce15:http://t.io/ann4:infod6:lengthi123e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789e1:z1:ye"
+    let span_opt: Option<ByteSpan> = find_top_dict_value_span(raw, "info", DecodeOptions.strict())?
+    let .Some(span) = span_opt else { assert false; return }
+    let raw_bs: [u8] = raw
+    let extracted: [u8] = raw_bs[span.start..span.end]
+    assert bytes_eq(extracted, "d6:lengthi123e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789e")
+
+    let parsed: Value = decode(raw)?
+    let (reencoded, enc_span_opt) = encode_with_top_key_span(parsed, "info")
+    let .Some(enc_span) = enc_span_opt else { assert false; return }
+    assert reencoded == std.bytes.of_str(raw)
+    assert enc_span == span
+
+    // Missing key returns None
+    assert find_top_dict_value_span(raw, "nope", DecodeOptions.strict())?.is_none()
+}
+
+test "bencode: nested dict key order restoration after child dict and streaming decode_prefix" {
+    // Outer dict key "b" has a nested dict with keys "a".."z"; outer key "a" after "b" MUST still fail UnsortedDictKeys!
+    assert (try validate_bencode("d1:bd1:ai1e1:zi2ee1:ai3ee")) == .Err(.UnsortedDictKeys { at: 18u64 })
+    assert (try decode("d1:bd1:ai1e1:zi2ee1:ai3ee")) == .Err(.UnsortedDictKeys { at: 18u64 })
+    // Outer duplicate key "b" after a nested dict MUST fail DuplicateDictKey!
+    assert (try validate_bencode("d1:bd1:ai1ee1:bi2ee")) == .Err(.DuplicateDictKey { at: 12u64 })
+    assert (try decode("d1:bd1:ai1ee1:bi2ee")) == .Err(.DuplicateDictKey { at: 12u64 })
+    // Valid nested dicts with ascending outer keys "a" < "b" < "c"
+    let valid_nested: str = "d1:ad1:zi1ee1:bd1:ai2e1:bi3ee1:ci4ee"
+    validate_bencode(valid_nested)?
+    assert encode(decode(valid_nested)?) == std.bytes.of_str(valid_nested)
+
+    // Streaming multiple back-to-back Bencode values via decode_prefix
+    let stream: [u8] = "i1e4:spamd1:ai2eel3:fooe"
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < stream.len() {
+        let (_, used) = decode_prefix(stream[pos..stream.len()])?
+        pos += used
+        count += 1u64
+    }
+    assert count == 4u64
+    assert pos == stream.len()
+}
+
+test "error: TorrentError.format produces descriptive messages" {
+    assert TorrentError.EmptyInput.format().contains("empty")
+    assert (TorrentError.NegativeZero { at: 0u64 }).format().contains("i-0e")
+    assert (TorrentError.UnsortedDictKeys { at: 7u64 }).format().contains("7")
+    assert (TorrentError.InvalidHashLength { expected: 40u64, found: 4u64 }).format().contains("40")
+    assert TorrentError.InvalidMagnetScheme.format().contains("magnet:?")
+    assert (TorrentError.PieceIndexOutOfRange { index: 5u64, count: 3u64 }).format().contains("5")
+}

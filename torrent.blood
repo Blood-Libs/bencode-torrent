@@ -1,0 +1,1298 @@
+/// BitTorrent `.torrent` metainfo parser, builder, and piece/Merkle verifier covering
+/// BEP-3 (v1), BEP-12 (announce-list), BEP-19 (url-list webseeds), BEP-27 (private flag),
+/// BEP-47 (hybrid padding files), and BEP-52 (v2 `meta version: 2`, `file tree`, `piece layers`,
+/// and Hybrid v1+v2 torrents).
+namespace bencode_torrent
+
+/// Detected BitTorrent metainfo format version.
+@derive(Copy, Eq, Show)
+pub enum TorrentVersion {
+    /// Classic BitTorrent v1 (BEP-3: SHA-1 pieces, `length` or `files`).
+    V1,
+    /// Pure BitTorrent v2 (BEP-52: `meta version: 2`, SHA-256 `file tree` and `piece layers`).
+    V2,
+    /// Hybrid BitTorrent v1 + v2 (both SHA-1 v1 fields and BEP-52 v2 fields).
+    Hybrid,
+}
+
+/// Flattened file entry inside a torrent (v1, v2, or Hybrid).
+@derive(Eq)
+pub struct FileEntry {
+    /// Path components relative to the torrent root (for single-file v1, `[info.name]`).
+    pub path: Vec<str>,
+    /// File length in bytes.
+    pub length: u64,
+    /// BEP-52 SHA-256 16 KiB Merkle root (`None` for v1-only or 0-byte v2 files).
+    pub pieces_root: Option<[u8; 32]>,
+    /// Optional BEP-47 file attribute string (e.g. `"p"` for hybrid padding files).
+    pub attr: Option<str>,
+    /// Optional legacy v1 hex MD5 checksum.
+    pub md5sum: Option<str>,
+}
+
+/// Return `true` if `f` is a BEP-47 padding file (`attr` contains `'p'`).
+pub fn FileEntry.is_padding(f: FileEntry) -> bool {
+    match f.attr {
+        .Some(a) => a.contains("p"),
+        .None => false,
+    }
+}
+
+/// Leaf metadata inside a BEP-52 `file tree` (`""` dictionary entry).
+@derive(Eq)
+pub struct FileTreeMeta {
+    pub length: u64,
+    pub pieces_root: Option<[u8; 32]>,
+    pub attr: Option<str>,
+}
+
+/// Recursive BEP-52 `file tree` node (either a file leaf or a directory mapping names to children).
+@derive(Eq)
+pub enum FileTreeNode {
+    File(FileTreeMeta),
+    Dir(Vec<(str, FileTreeNode)>),
+}
+
+/// BEP-52 `piece layers` mapping a file's 32-byte `pieces root` to its 32-byte piece hashes.
+@derive(Eq)
+pub struct PieceLayer {
+    pub pieces_root: [u8; 32],
+    pub hashes: Vec<[u8; 32]>,
+}
+
+/// Parsed `info` dictionary of a `.torrent` file along with its exact raw bytes and computed InfoHashes.
+@derive(Eq)
+pub struct TorrentInfo {
+    /// Detected version (`V1`, `V2`, or `Hybrid`).
+    pub version: TorrentVersion,
+    /// Torrent display / root directory name (`info.name`).
+    pub name: str,
+    /// Piece length in bytes (`info["piece length"]`).
+    pub piece_length: u64,
+    /// BEP-52 `meta version` (`Some(2)` for v2/Hybrid, `None` for v1).
+    pub meta_version: Option<i64>,
+    /// BEP-27 private tracker flag (`info.private == 1`).
+    pub is_private: bool,
+    /// `true` when v1 layout uses single-file `info.length`, or single-file v2 torrent.
+    pub is_single_file: bool,
+    /// Total non-padding payload size in bytes.
+    pub total_length: u64,
+    /// File entries (includes BEP-47 padding files in multi-file hybrid/v1 torrents; use `payload_files()` to filter).
+    pub files: Vec<FileEntry>,
+    /// v1 20-byte SHA-1 piece hashes (empty for pure v2).
+    pub pieces_v1: Vec<[u8; 20]>,
+    /// Recursive BEP-52 `file tree` (`Some` for v2 and Hybrid, `None` for v1).
+    pub file_tree: Option<FileTreeNode>,
+    /// Exact raw Bencode bytes of the `info` dictionary captured directly from the input.
+    pub raw_info: Vec<u8>,
+    /// SHA-1 InfoHash v1 (`Some` for V1 and Hybrid, `None` for pure V2).
+    pub info_hash_v1: Option<InfoHashV1>,
+    /// SHA-256 InfoHash v2 (`Some` for V2 and Hybrid, `None` for pure V1).
+    pub info_hash_v2: Option<InfoHashV2>,
+}
+
+/// Return all non-padding payload files of `info`.
+pub fn TorrentInfo.payload_files(info: TorrentInfo) -> Vec<FileEntry> {
+    let out: Vec<FileEntry> = Vec.new<FileEntry>()
+    for i: u64 in 0u64..info.files.len() {
+        if !info.files[i].is_padding() {
+            out.push(info.files[i].clone())
+        }
+    }
+    out
+}
+
+/// Parsed `.torrent` metainfo document.
+@derive(Eq)
+pub struct Torrent {
+    /// Primary tracker URL (`announce`).
+    pub announce: Option<str>,
+    /// BEP-12 tracker tiers (`announce-list`).
+    pub announce_list: Vec<Vec<str>>,
+    /// Creation Unix timestamp (`creation date`).
+    pub creation_date: Option<i64>,
+    /// Optional comment (`comment`).
+    pub comment: Option<str>,
+    /// Optional creator software (`created by`).
+    pub created_by: Option<str>,
+    /// Optional character encoding hint (`encoding`).
+    pub encoding: Option<str>,
+    /// BEP-19 webseed URLs (`url-list`, supporting both single-string and list encodings).
+    pub url_list: Vec<str>,
+    /// Parsed `info` dictionary and InfoHashes.
+    pub info: TorrentInfo,
+    /// BEP-52 `piece layers` entries.
+    pub piece_layers: Vec<PieceLayer>,
+}
+
+/// Return the detected `TorrentVersion`.
+pub fn Torrent.version(t: Torrent) -> TorrentVersion { t.info.version }
+
+/// Return the v1 SHA-1 InfoHash (`Some` for V1 and Hybrid).
+pub fn Torrent.info_hash_v1(t: Torrent) -> Option<InfoHashV1> { t.info.info_hash_v1 }
+
+/// Return the v2 SHA-256 InfoHash (`Some` for V2 and Hybrid).
+pub fn Torrent.info_hash_v2(t: Torrent) -> Option<InfoHashV2> { t.info.info_hash_v2 }
+
+/// Look up the BEP-52 `PieceLayer` for a file's 32-byte `pieces_root`.
+pub fn Torrent.piece_layer_for(t: Torrent, pieces_root: [u8; 32]) -> Option<view PieceLayer> {
+    for i: u64 in 0u64..t.piece_layers.len() {
+        if t.piece_layers[i].pieces_root == pieces_root {
+            return .Some(t.piece_layers[i])
+        }
+    }
+    .None
+}
+
+/// Return deduplicated tracker URLs combining `announce` and `announce_list` tiers in priority order.
+pub fn Torrent.all_trackers(t: Torrent) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match t.announce {
+        .Some(a) => {
+            if !a.is_empty() { out.push(a.clone()) }
+        },
+        .None => {},
+    }
+    for i: u64 in 0u64..t.announce_list.len() {
+        for j: u64 in 0u64..t.announce_list[i].len() {
+            let url: view str = t.announce_list[i][j]
+            if !url.is_empty() && !vec_contains_str(out.view_of(), url) {
+                out.push(url.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Convert `t` into a structured `MagnetUri` (supporting v1, v2, and hybrid magnets).
+pub fn Torrent.to_magnet(t: Torrent) -> MagnetUri {
+    MagnetUri {
+        info_hash_v1: t.info.info_hash_v1,
+        info_hash_v2: t.info.info_hash_v2,
+        display_name: .Some(t.info.name.clone()),
+        trackers: t.all_trackers(),
+        web_seeds: t.url_list.clone(),
+        exact_length: .Some(t.info.total_length),
+        peers: Vec.new<str>(),
+        select_only: Vec.new<SelectRange>(),
+        extra_params: Vec.new<(str, str)>(),
+    }
+}
+
+/// Generate a canonical BEP-9/BEP-52 Magnet URI string directly from `t`.
+pub fn Torrent.to_magnet_uri(t: Torrent) -> str {
+    format_magnet(t.to_magnet())
+}
+
+/// Verify a BitTorrent v1 piece at `piece_index` against its SHA-1 hash in `info.pieces`.
+pub fn Torrent.verify_piece_v1(t: Torrent, piece_index: u64, data: [u8]) -> bool fails { TorrentError } {
+    let count: u64 = t.info.pieces_v1.len()
+    if piece_index >= count {
+        fail .PieceIndexOutOfRange { index: piece_index, count }
+    }
+    std.crypto.sha1(data) == t.info.pieces_v1[piece_index]
+}
+
+/// Verify a file's raw bytes against its BEP-52 `length`, `pieces root`, and (when `len > piece_length`) `piece layers`.
+pub fn Torrent.verify_file_merkle_v2(t: Torrent, file_path: [str], data: [u8]) -> bool fails { TorrentError } {
+    let found_idx: Option<u64> = .None
+    for i: u64 in 0u64..t.info.files.len() {
+        if !t.info.files[i].is_padding() && str_slice_eq(t.info.files[i].path.view_of(), file_path) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { fail .MissingField }
+    let entry: view FileEntry = t.info.files[idx]
+    if data.len() != entry.length { return false }
+    if data.is_empty() { return entry.pieces_root.is_none() }
+
+    let .Some(expected_root) = entry.pieces_root else { return false }
+    let computed: FileMerkleResult = merkle_file_hashes(data, t.info.piece_length)?
+    let .Some(actual_root) = computed.pieces_root else { return false }
+    if actual_root != expected_root { return false }
+
+    if data.len() > t.info.piece_length {
+        let .Some(layer) = t.piece_layer_for(expected_root) else { return false }
+        if layer.hashes.len() != computed.piece_layer.len() { return false }
+        for i: u64 in 0u64..layer.hashes.len() {
+            if layer.hashes[i] != computed.piece_layer[i] { return false }
+        }
+    }
+    true
+}
+
+/// Verify every BEP-52 `piece layer` in `t` hashes up to its declared `pieces root`.
+pub fn Torrent.verify_piece_layers(t: Torrent) -> bool {
+    for i: u64 in 0u64..t.piece_layers.len() {
+        if !verify_merkle_piece_layer(
+            t.piece_layers[i].pieces_root,
+            t.piece_layers[i].hashes.view_of(),
+            t.info.piece_length,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// Re-encode `t` to canonical `.torrent` Bencode bytes, preserving `t.info.raw_info` verbatim
+/// so `info_hash_v1` and `info_hash_v2` remain bit-for-bit identical.
+pub fn Torrent.to_bencode_bytes(t: Torrent) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(100u8) // 'd'
+
+    // Top-level keys emitted in strict raw-byte lexicographical order:
+    // "announce" < "announce-list" < "comment" < "created by" < "creation date"
+    // < "encoding" < "info" < "piece layers" < "url-list"
+    match t.announce {
+        .Some(a) => {
+            push_bencode_str_key("announce", mut out)
+            encode_into(Value.str_bytes(a), mut out)
+        },
+        .None => {},
+    }
+    if !t.announce_list.is_empty() {
+        push_bencode_str_key("announce-list", mut out)
+        let tiers: Vec<Value> = Vec.with_capacity<Value>(t.announce_list.len())
+        for i: u64 in 0u64..t.announce_list.len() {
+            let tier: Vec<Value> = Vec.with_capacity<Value>(t.announce_list[i].len())
+            for j: u64 in 0u64..t.announce_list[i].len() {
+                tier.push(Value.str_bytes(t.announce_list[i][j]))
+            }
+            tiers.push(.List(move tier))
+        }
+        encode_into(.List(move tiers), mut out)
+    }
+    match t.comment {
+        .Some(c) => {
+            push_bencode_str_key("comment", mut out)
+            encode_into(Value.str_bytes(c), mut out)
+        },
+        .None => {},
+    }
+    match t.created_by {
+        .Some(cb) => {
+            push_bencode_str_key("created by", mut out)
+            encode_into(Value.str_bytes(cb), mut out)
+        },
+        .None => {},
+    }
+    match t.creation_date {
+        .Some(ts) => {
+            push_bencode_str_key("creation date", mut out)
+            encode_into(.Int(ts), mut out)
+        },
+        .None => {},
+    }
+    match t.encoding {
+        .Some(enc) => {
+            push_bencode_str_key("encoding", mut out)
+            encode_into(Value.str_bytes(enc), mut out)
+        },
+        .None => {},
+    }
+
+    // Raw `info` dictionary emitted verbatim to guarantee exact InfoHash preservation.
+    push_bencode_str_key("info", mut out)
+    out.push_bytes(t.info.raw_info.view_of())
+
+    if t.info.version is .V2 | .Hybrid {
+        push_bencode_str_key("piece layers", mut out)
+        let layer_entries: Vec<(Vec<u8>, Value)> = Vec.with_capacity<(Vec<u8>, Value)>(t.piece_layers.len())
+        for i: u64 in 0u64..t.piece_layers.len() {
+            let k: Vec<u8> = hash32_to_vec(t.piece_layers[i].pieces_root)
+            let v_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.piece_layers[i].hashes.len() * 32u64)
+            for j: u64 in 0u64..t.piece_layers[i].hashes.len() {
+                v_bytes.push_bytes(t.piece_layers[i].hashes[j])
+            }
+            layer_entries.push((move k, .Bytes(std.bytes.Bytes.into_vec(move v_bytes))))
+        }
+        encode_into(.Dict(move layer_entries), mut out)
+    }
+
+    if !t.url_list.is_empty() {
+        push_bencode_str_key("url-list", mut out)
+        let urls: Vec<Value> = Vec.with_capacity<Value>(t.url_list.len())
+        for i: u64 in 0u64..t.url_list.len() {
+            urls.push(Value.str_bytes(t.url_list[i]))
+        }
+        encode_into(.List(move urls), mut out)
+    }
+
+    out.push_byte(101u8) // 'e'
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Internal Helpers ---
+
+priv fn push_bencode_str_key(key: str, mut out: std.bytes.Bytes) {
+    let bs: [u8] = key
+    out.push_u64(bs.len())
+    out.push_byte(58u8)
+    out.push_bytes(bs)
+}
+
+priv fn hash32_to_vec(h: [u8; 32]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i: u64 in 0u64..32u64 {
+        v.push(h[i])
+    }
+    v
+}
+
+priv fn slice_to_hash20(bs: [u8], off: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i: u64 in 0u64..20u64 {
+        out[i] = bs[off + i]
+    }
+    out
+}
+
+priv fn slice_to_hash32(bs: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i: u64 in 0u64..32u64 {
+        out[i] = bs[off + i]
+    }
+    out
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for i: u64 in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn str_slice_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Validate a single file/directory path segment: non-empty, not `.` or `..`, no `/`, `\`, or NUL.
+priv fn validate_path_segment(seg: str) fails { TorrentError } {
+    let bs: [u8] = seg
+    if bs.is_empty() { fail .InvalidPath }
+    if seg == "." || seg == ".." { fail .InvalidPath }
+    for i: u64 in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == 0u8 || b == 47u8 || b == 92u8 {
+            fail .InvalidPath
+        }
+    }
+}
+
+priv fn decode_utf8_bytes(bs: [u8]) -> str fails { TorrentError } {
+    try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+priv fn value_to_utf8(v: Value) -> str fails { TorrentError } {
+    match v {
+        .Bytes(bs) => decode_utf8_bytes(bs.view_of())?,
+        _ => fail .InvalidFieldType,
+    }
+}
+
+priv fn value_to_int(v: Value) -> i64 fails { TorrentError } {
+    match v {
+        .Int(n) => n,
+        _ => fail .InvalidFieldType,
+    }
+}
+
+priv fn parse_announce_list(v: Value) -> Vec<Vec<str>> fails { TorrentError } {
+    match v {
+        .List(tiers) => {
+            let out: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(tiers.len())
+            for i: u64 in 0u64..tiers.len() {
+                match tiers[i] {
+                    .List(urls) => {
+                        let tier: Vec<str> = Vec.with_capacity<str>(urls.len())
+                        for j: u64 in 0u64..urls.len() {
+                            tier.push(value_to_utf8(urls[j])?)
+                        }
+                        out.push(move tier)
+                    },
+                    _ => fail .InvalidFieldType,
+                }
+            }
+            out
+        },
+        _ => fail .InvalidFieldType,
+    }
+}
+
+priv fn parse_url_list(v: Value) -> Vec<str> fails { TorrentError } {
+    let out: Vec<str> = Vec.new<str>()
+    match v {
+        .Bytes(bs) => {
+            let s: str = decode_utf8_bytes(bs.view_of())?
+            if !s.is_empty() { out.push(s) }
+        },
+        .List(items) => {
+            for i: u64 in 0u64..items.len() {
+                let s: str = value_to_utf8(items[i])?
+                if !s.is_empty() { out.push(s) }
+            }
+        },
+        _ => fail .InvalidFieldType,
+    }
+    out
+}
+
+priv fn parse_piece_layers(v: Value) -> Vec<PieceLayer> fails { TorrentError } {
+    match v {
+        .Dict(entries) => {
+            let out: Vec<PieceLayer> = Vec.with_capacity<PieceLayer>(entries.len())
+            for i: u64 in 0u64..entries.len() {
+                let key_bs: [u8] = entries[i].0.view_of()
+                if key_bs.len() != 32u64 { fail .InvalidPieceLayers }
+                let root: [u8; 32] = slice_to_hash32(key_bs, 0u64)
+                match entries[i].1 {
+                    .Bytes(val_bs) => {
+                        let vn: u64 = val_bs.len()
+                        if vn == 0u64 || (vn % 32u64) != 0u64 { fail .InvalidPieceLayers }
+                        let count: u64 = vn / 32u64
+                        let hashes: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(count)
+                        for j: u64 in 0u64..count {
+                            hashes.push(slice_to_hash32(val_bs.view_of(), j * 32u64))
+                        }
+                        out.push(PieceLayer { pieces_root: root, hashes })
+                    },
+                    _ => fail .InvalidPieceLayers,
+                }
+            }
+            out
+        },
+        _ => fail .InvalidPieceLayers,
+    }
+}
+
+priv fn parse_file_tree_node(v: Value, mut prefix: Vec<str>, mut flat: Vec<FileEntry>) -> FileTreeNode fails { TorrentError } {
+    match v {
+        .Dict(entries) => {
+            // Check whether this node is a BEP-52 file leaf (contains empty-string key `""`).
+            let has_empty_key: bool = for i: u64 in 0u64..entries.len() {
+                if entries[i].0.is_empty() {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_empty_key {
+                // Leaf file dict must only contain `""` and must not sit at root (`prefix.is_empty()`).
+                if entries.len() != 1u64 || prefix.is_empty() { fail .InvalidFileTree }
+                match entries[0u64].1 {
+                    .Dict(_) => {
+                        let meta_val: view Value = entries[0u64].1
+                        let .Some(len_v) = meta_val.dict_get_str_view("length") else { fail .InvalidFileTree }
+                        let raw_len: i64 = value_to_int(len_v)?
+                        if raw_len < 0i64 { fail .InvalidFileLength { value: raw_len } }
+                        let file_len: u64 = raw_len.to_u64()
+
+                        let pieces_root: Option<[u8; 32]> = match meta_val.dict_get_str_view("pieces root") {
+                            .Some(pr_v) => {
+                                if file_len == 0u64 { fail .InvalidFileTree }
+                                match pr_v {
+                                    .Bytes(pr_bs) => {
+                                        if pr_bs.len() != 32u64 { fail .InvalidFileTree }
+                                        .Some(slice_to_hash32(pr_bs.view_of(), 0u64))
+                                    },
+                                    _ => fail .InvalidFileTree,
+                                }
+                            },
+                            .None => {
+                                if file_len > 0u64 { fail .InvalidFileTree }
+                                .None
+                            },
+                        }
+
+                        let attr: Option<str> = match meta_val.dict_get_str_view("attr") {
+                            .Some(a_v) => .Some(value_to_utf8(a_v)?),
+                            .None => .None,
+                        }
+
+                        flat.push(FileEntry {
+                            path: prefix.clone(),
+                            length: file_len,
+                            pieces_root,
+                            attr: attr.clone(),
+                            md5sum: .None,
+                        })
+                        return .File(FileTreeMeta { length: file_len, pieces_root, attr })
+                    },
+                    _ => fail .InvalidFileTree,
+                }
+            }
+
+            // Directory node.
+            let children: Vec<(str, FileTreeNode)> = Vec.with_capacity<(str, FileTreeNode)>(entries.len())
+            for i: u64 in 0u64..entries.len() {
+                let seg: str = decode_utf8_bytes(entries[i].0.view_of())?
+                validate_path_segment(seg)?
+                prefix.push(seg.clone())
+                let child: FileTreeNode = parse_file_tree_node(entries[i].1, mut prefix, mut flat)?
+                prefix.truncate(prefix.len() - 1u64)
+                children.push((seg, move child))
+            }
+            .Dir(move children)
+        },
+        _ => fail .InvalidFileTree,
+    }
+}
+
+priv fn parse_v1_files(v: Value) -> Vec<FileEntry> fails { TorrentError } {
+    match v {
+        .List(items) => {
+            let out: Vec<FileEntry> = Vec.with_capacity<FileEntry>(items.len())
+            for i: u64 in 0u64..items.len() {
+                let item: view Value = items[i]
+                if !item.is_dict() { fail .InvalidFieldType }
+                let .Some(len_v) = item.dict_get_str_view("length") else { fail .MissingField }
+                let raw_len: i64 = value_to_int(len_v)?
+                if raw_len < 0i64 { fail .InvalidFileLength { value: raw_len } }
+                let .Some(path_v) = item.dict_get_str_view("path") else { fail .MissingField }
+                let path: Vec<str> = match path_v {
+                    .List(segs) => {
+                        if segs.is_empty() { fail .InvalidPath }
+                        let ps: Vec<str> = Vec.with_capacity<str>(segs.len())
+                        for j: u64 in 0u64..segs.len() {
+                            let seg: str = value_to_utf8(segs[j])?
+                            validate_path_segment(seg)?
+                            ps.push(seg)
+                        }
+                        ps
+                    },
+                    _ => fail .InvalidFieldType,
+                }
+                let attr: Option<str> = match item.dict_get_str_view("attr") {
+                    .Some(av) => .Some(value_to_utf8(av)?),
+                    .None => .None,
+                }
+                let md5sum: Option<str> = match item.dict_get_str_view("md5sum") {
+                    .Some(mv) => .Some(value_to_utf8(mv)?),
+                    .None => .None,
+                }
+                out.push(FileEntry {
+                    path,
+                    length: raw_len.to_u64(),
+                    pieces_root: .None,
+                    attr,
+                    md5sum,
+                })
+            }
+            out
+        },
+        _ => fail .InvalidFieldType,
+    }
+}
+
+/// Parse a `.torrent` metainfo buffer with custom Bencode `DecodeOptions` (e.g. `DecodeOptions.lenient()`
+/// for real-world torrents with non-canonical key ordering), computing exact v1/v2 InfoHashes directly
+/// from the raw `info` dictionary byte span in `input`.
+pub fn parse_torrent_with_options(input: [u8], opts: DecodeOptions) -> Torrent fails { TorrentError } {
+    let .Some(info_span) = find_top_dict_value_span(input, "info", opts)? else {
+        fail .MissingField
+    }
+    let raw_info: Vec<u8> = input[info_span.start..info_span.end].to_vec()
+
+    let root: Value = decode_with_options(input, opts)?
+    if !root.is_dict() { fail .NotADict }
+
+    let announce: Option<str> = match root.dict_get_str_view("announce") {
+        .Some(v) => .Some(value_to_utf8(v)?),
+        .None => .None,
+    }
+    let announce_list: Vec<Vec<str>> = match root.dict_get_str_view("announce-list") {
+        .Some(v) => parse_announce_list(v)?,
+        .None => Vec.new<Vec<str>>(),
+    }
+    let creation_date: Option<i64> = match root.dict_get_str_view("creation date") {
+        .Some(v) => .Some(value_to_int(v)?),
+        .None => .None,
+    }
+    let comment: Option<str> = match root.dict_get_str_view("comment") {
+        .Some(v) => .Some(value_to_utf8(v)?),
+        .None => .None,
+    }
+    let created_by: Option<str> = match root.dict_get_str_view("created by") {
+        .Some(v) => .Some(value_to_utf8(v)?),
+        .None => .None,
+    }
+    let encoding: Option<str> = match root.dict_get_str_view("encoding") {
+        .Some(v) => .Some(value_to_utf8(v)?),
+        .None => .None,
+    }
+    let url_list: Vec<str> = match root.dict_get_str_view("url-list") {
+        .Some(v) => parse_url_list(v)?,
+        .None => Vec.new<str>(),
+    }
+    let piece_layers: Vec<PieceLayer> = match root.dict_get_str_view("piece layers") {
+        .Some(v) => parse_piece_layers(v)?,
+        .None => Vec.new<PieceLayer>(),
+    }
+
+    let .Some(info_val) = root.dict_get_str_view("info") else { fail .MissingField }
+    if !info_val.is_dict() { fail .NotADict }
+
+    let .Some(name_v) = info_val.dict_get_str_view("name") else { fail .MissingField }
+    let name: str = value_to_utf8(name_v)?
+    validate_path_segment(name)?
+
+    let .Some(pl_v) = info_val.dict_get_str_view("piece length") else { fail .MissingField }
+    let raw_pl: i64 = value_to_int(pl_v)?
+    if raw_pl <= 0i64 { fail .InvalidPieceLength { value: raw_pl } }
+    let piece_length: u64 = raw_pl.to_u64()
+
+    let is_private: bool = match info_val.dict_get_str_view("private") {
+        .Some(pv) => value_to_int(pv)? == 1i64,
+        .None => false,
+    }
+
+    let meta_version: Option<i64> = match info_val.dict_get_str_view("meta version") {
+        .Some(mv) => {
+            let ver: i64 = value_to_int(mv)?
+            if ver != 2i64 { fail .InvalidMetaVersion { version: ver } }
+            .Some(ver)
+        },
+        .None => .None,
+    }
+
+    // Detect v1 fields.
+    let pieces_opt: Option<view Value> = info_val.dict_get_str_view("pieces")
+    let length_opt: Option<view Value> = info_val.dict_get_str_view("length")
+    let files_opt: Option<view Value> = info_val.dict_get_str_view("files")
+
+    if length_opt.is_some() && files_opt.is_some() {
+        fail .InvalidFieldType
+    }
+    let has_v1_layout: bool = length_opt.is_some() || files_opt.is_some()
+    let has_v1_pieces: bool = pieces_opt.is_some()
+    if has_v1_layout != has_v1_pieces {
+        fail .MissingField
+    }
+    let has_v1: bool = has_v1_pieces && has_v1_layout
+
+    // Detect v2 fields.
+    let file_tree_opt: Option<view Value> = info_val.dict_get_str_view("file tree")
+    let has_v2: bool = match (meta_version, file_tree_opt) {
+        (.Some(2i64), .Some(_)) => true,
+        (.Some(_), .None) => fail .InvalidFileTree,
+        (.None, .Some(_)) => fail .InvalidFileTree,
+        _ => false,
+    }
+
+    if !has_v1 && !has_v2 {
+        fail .UnsupportedVersion
+    }
+
+    let version: TorrentVersion = if has_v1 && has_v2 {
+        .Hybrid
+    } else if has_v2 {
+        .V2
+    } else {
+        .V1
+    }
+
+    if has_v2 && (piece_length < MERKLE_BLOCK_SIZE || !is_power_of_two(piece_length)) {
+        fail .InvalidPieceLength { value: raw_pl }
+    }
+
+    // Parse v1 pieces and file layout.
+    let pieces_v1: Vec<[u8; 20]> = Vec.new<[u8; 20]>()
+    let v1_files: Vec<FileEntry> = Vec.new<FileEntry>()
+    let is_single_file: bool = false
+
+    if has_v1 {
+        let .Some(pv) = pieces_opt else { fail .MissingField }
+        match pv {
+            .Bytes(pbs) => {
+                if (pbs.len() % 20u64) != 0u64 {
+                    fail .InvalidPiecesLength { length: pbs.len() }
+                }
+                let p_count: u64 = pbs.len() / 20u64
+                for i: u64 in 0u64..p_count {
+                    pieces_v1.push(slice_to_hash20(pbs.view_of(), i * 20u64))
+                }
+            },
+            _ => fail .InvalidFieldType,
+        }
+
+        match length_opt {
+            .Some(lv) => {
+                is_single_file = true
+                let raw_len: i64 = value_to_int(lv)?
+                if raw_len < 0i64 { fail .InvalidFileLength { value: raw_len } }
+                let md5sum: Option<str> = match info_val.dict_get_str_view("md5sum") {
+                    .Some(mv) => .Some(value_to_utf8(mv)?),
+                    .None => .None,
+                }
+                let single_path: Vec<str> = Vec.new<str>()
+                single_path.push(name.clone())
+                v1_files.push(FileEntry {
+                    path: single_path,
+                    length: raw_len.to_u64(),
+                    pieces_root: .None,
+                    attr: .None,
+                    md5sum,
+                })
+            },
+            .None => {
+                let .Some(fv) = files_opt else { fail .MissingField }
+                v1_files = parse_v1_files(fv)?
+            },
+        }
+
+        let v1_stream_len: u64 = 0u64
+        for i: u64 in 0u64..v1_files.len() {
+            if v1_files[i].length > std.u64.MAX - v1_stream_len {
+                fail .IntegerOverflow { at: 0u64 }
+            }
+            v1_stream_len += v1_files[i].length
+        }
+        let expected_v1_pieces: u64 = if v1_stream_len == 0u64 {
+            0u64
+        } else {
+            (v1_stream_len - 1u64) / piece_length + 1u64
+        }
+        if pieces_v1.len() != expected_v1_pieces {
+            fail .InvalidPiecesLength { length: pieces_v1.len() * 20u64 }
+        }
+    }
+
+    // Parse v2 `file tree` and validate `piece layers`.
+    let file_tree: Option<FileTreeNode> = .None
+    let v2_files: Vec<FileEntry> = Vec.new<FileEntry>()
+    if has_v2 {
+        let .Some(ftv) = file_tree_opt else { fail .InvalidFileTree }
+        let prefix: Vec<str> = Vec.new<str>()
+        let tree: FileTreeNode = parse_file_tree_node(ftv, mut prefix, mut v2_files)?
+        if v2_files.is_empty() { fail .InvalidFileTree }
+        file_tree = .Some(move tree)
+
+        if !has_v1 {
+            is_single_file = v2_files.len() == 1u64 && v2_files[0u64].path.len() == 1u64 && v2_files[0u64].path[0u64] == name
+        }
+
+        // Validate every v2 file exceeding piece_length has a valid Merkle-verified piece layer.
+        for i: u64 in 0u64..v2_files.len() {
+            let f_len: u64 = v2_files[i].length
+            if f_len > piece_length {
+                let .Some(pr) = v2_files[i].pieces_root else { fail .InvalidFileTree }
+                let expected_hashes: u64 = (f_len - 1u64) / piece_length + 1u64
+                let found_layer: bool = for j: u64 in 0u64..piece_layers.len() {
+                    if piece_layers[j].pieces_root == pr {
+                        if piece_layers[j].hashes.len() != expected_hashes {
+                            fail .InvalidPieceLayers
+                        }
+                        if !verify_merkle_piece_layer(pr, piece_layers[j].hashes.view_of(), piece_length) {
+                            fail .InvalidPieceLayers
+                        }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found_layer { fail .InvalidPieceLayers }
+            }
+        }
+    }
+
+    // Reconcile files and compute non-padding total length.
+    let final_files: Vec<FileEntry> = Vec.new<FileEntry>()
+    let total_length: u64 = 0u64
+
+    if version is .V1 {
+        for i: u64 in 0u64..v1_files.len() {
+            if !v1_files[i].is_padding() {
+                total_length += v1_files[i].length
+            }
+        }
+        final_files = move v1_files
+    } else if version is .V2 {
+        for i: u64 in 0u64..v2_files.len() {
+            total_length += v2_files[i].length
+        }
+        final_files = move v2_files
+    } else {
+        // Hybrid: verify every non-padding v1 file matches v2 `file tree` and attach `pieces_root`.
+        let matched_v2: u64 = 0u64
+        for i: u64 in 0u64..v1_files.len() {
+            let entry: FileEntry = v1_files[i].clone()
+            if !entry.is_padding() {
+                let matched: bool = false
+                for j: u64 in 0u64..v2_files.len() {
+                    if str_slice_eq(entry.path.view_of(), v2_files[j].path.view_of()) {
+                        if entry.length != v2_files[j].length {
+                            fail .InconsistentHybrid
+                        }
+                        entry.pieces_root = v2_files[j].pieces_root
+                        matched = true
+                        matched_v2 += 1u64
+                        break
+                    }
+                }
+                if !matched { fail .InconsistentHybrid }
+                total_length += entry.length
+            }
+            final_files.push(move entry)
+        }
+        if matched_v2 != v2_files.len() { fail .InconsistentHybrid }
+    }
+
+    let info_hash_v1: Option<InfoHashV1> = if has_v1 {
+        .Some(InfoHashV1.from_raw_info(raw_info.view_of()))
+    } else {
+        .None
+    }
+    let info_hash_v2: Option<InfoHashV2> = if has_v2 {
+        .Some(InfoHashV2.from_raw_info(raw_info.view_of()))
+    } else {
+        .None
+    }
+
+    let info: TorrentInfo = TorrentInfo {
+        version,
+        name,
+        piece_length,
+        meta_version,
+        is_private,
+        is_single_file,
+        total_length,
+        files: final_files,
+        pieces_v1,
+        file_tree,
+        raw_info,
+        info_hash_v1,
+        info_hash_v2,
+    }
+
+    Torrent {
+        announce,
+        announce_list,
+        creation_date,
+        comment,
+        created_by,
+        encoding,
+        url_list,
+        info,
+        piece_layers,
+    }
+}
+
+/// Parse a strict canonical BEP-3 / BEP-52 `.torrent` buffer.
+pub fn parse_torrent(input: [u8]) -> Torrent fails { TorrentError } {
+    parse_torrent_with_options(input, DecodeOptions.strict())?
+}
+
+// --- Canonical `.torrent` Builder (v1, v2, and Hybrid) ---
+
+/// In-memory file payload passed to `TorrentBuilder`.
+@derive(Eq)
+pub struct InputFile {
+    /// Relative path components (e.g. `["docs", "readme.txt"]`). For a single-file torrent,
+    /// `[name]` or an empty path `[]` (which defaults to `[name]`).
+    pub path: Vec<str>,
+    /// Raw file content bytes.
+    pub data: Vec<u8>,
+}
+
+/// Builder for creating canonical BitTorrent v1 (BEP-3), v2 (BEP-52), and Hybrid `.torrent` files.
+pub struct TorrentBuilder {
+    priv version: TorrentVersion,
+    priv name: str,
+    priv piece_length: u64,
+    priv announce: Option<str>,
+    priv announce_list: Vec<Vec<str>>,
+    priv url_list: Vec<str>,
+    priv creation_date: Option<i64>,
+    priv comment: Option<str>,
+    priv created_by: Option<str>,
+    priv encoding: Option<str>,
+    priv is_private: bool,
+    priv files: Vec<InputFile>,
+}
+
+/// Create a new `TorrentBuilder` for `version`, root `name`, and `piece_length`.
+pub fn TorrentBuilder.new(version: TorrentVersion, name: str, piece_length: u64) -> TorrentBuilder {
+    TorrentBuilder {
+        version,
+        name: name.clone(),
+        piece_length,
+        announce: .None,
+        announce_list: Vec.new<Vec<str>>(),
+        url_list: Vec.new<str>(),
+        creation_date: .None,
+        comment: .None,
+        created_by: .None,
+        encoding: .None,
+        is_private: false,
+        files: Vec.new<InputFile>(),
+    }
+}
+
+/// Convenience constructor for a single-file torrent builder.
+pub fn TorrentBuilder.single_file(
+    version: TorrentVersion,
+    name: str,
+    piece_length: u64,
+    data: [u8],
+) -> TorrentBuilder {
+    let b: TorrentBuilder = TorrentBuilder.new(version, name, piece_length)
+    let empty_path: Vec<str> = Vec.new<str>()
+    b.add_file(empty_path.view_of(), data)
+    b
+}
+
+/// Add a file at relative `path` with raw bytes `data`.
+pub fn TorrentBuilder.add_file(mut b: TorrentBuilder, path: [str], data: [u8]) {
+    let owned_path: Vec<str> = Vec.with_capacity<str>(path.len())
+    for i: u64 in 0u64..path.len() {
+        owned_path.push(path[i].clone())
+    }
+    b.files.push(InputFile { path: owned_path, data: data.to_vec() })
+}
+
+/// Set primary `announce` tracker URL.
+pub fn TorrentBuilder.set_announce(mut b: TorrentBuilder, url: str) {
+    b.announce = .Some(url.clone())
+}
+
+/// Append a BEP-12 tracker tier to `announce-list`.
+pub fn TorrentBuilder.add_tracker_tier(mut b: TorrentBuilder, tier: [str]) {
+    let owned_tier: Vec<str> = Vec.with_capacity<str>(tier.len())
+    for i: u64 in 0u64..tier.len() {
+        owned_tier.push(tier[i].clone())
+    }
+    b.announce_list.push(move owned_tier)
+}
+
+/// Append a BEP-19 webseed URL to `url-list`.
+pub fn TorrentBuilder.add_webseed(mut b: TorrentBuilder, url: str) {
+    b.url_list.push(url.clone())
+}
+
+/// Set Unix timestamp `creation date`.
+pub fn TorrentBuilder.set_creation_date(mut b: TorrentBuilder, ts: i64) {
+    b.creation_date = .Some(ts)
+}
+
+/// Set optional `comment`.
+pub fn TorrentBuilder.set_comment(mut b: TorrentBuilder, comment: str) {
+    b.comment = .Some(comment.clone())
+}
+
+/// Set optional `created by`.
+pub fn TorrentBuilder.set_created_by(mut b: TorrentBuilder, created_by: str) {
+    b.created_by = .Some(created_by.clone())
+}
+
+/// Set optional `encoding`.
+pub fn TorrentBuilder.set_encoding(mut b: TorrentBuilder, encoding: str) {
+    b.encoding = .Some(encoding.clone())
+}
+
+/// Set BEP-27 `private` flag (`1` when `true`, omitted when `false`).
+pub fn TorrentBuilder.set_private(mut b: TorrentBuilder, is_private: bool) {
+    b.is_private = is_private
+}
+
+/// Insert a file into a recursive Bencode `file tree` dictionary structure (`FileTreeNode.Dir`).
+priv fn insert_into_file_tree(
+    mut children: Vec<(str, FileTreeNode)>,
+    path: [str],
+    depth: u64,
+    move meta: FileTreeMeta,
+) fails { TorrentError } {
+    let seg: str = path[depth].clone()
+    let is_last: bool = depth + 1u64 == path.len()
+
+    for i: u64 in 0u64..children.len() {
+        if children[i].0 == seg {
+            if is_last { fail .InvalidFileTree }
+            match children[i].1 {
+                .Dir(sub) => {
+                    let sub_copy: Vec<(str, FileTreeNode)> = sub.clone()
+                    insert_into_file_tree(mut sub_copy, path, depth + 1u64, move meta)?
+                    children[i].1 = .Dir(move sub_copy)
+                    return
+                },
+                .File(_) => fail .InvalidFileTree,
+            }
+        }
+    }
+
+    if is_last {
+        children.push((seg, .File(move meta)))
+    } else {
+        let sub: Vec<(str, FileTreeNode)> = Vec.new<(str, FileTreeNode)>()
+        insert_into_file_tree(mut sub, path, depth + 1u64, move meta)?
+        children.push((seg, .Dir(move sub)))
+    }
+}
+
+/// Convert a `FileTreeNode` into its canonical BEP-52 Bencode `Value.Dict`.
+priv fn file_tree_node_to_value(node: FileTreeNode) -> Value {
+    match node {
+        .File(meta) => {
+            let meta_entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+            match meta.attr {
+                .Some(a) => meta_entries.push((std.bytes.of_str("attr"), Value.str_bytes(a))),
+                .None => {},
+            }
+            meta_entries.push((std.bytes.of_str("length"), .Int(meta.length.to_i64())))
+            match meta.pieces_root {
+                .Some(pr) => meta_entries.push((std.bytes.of_str("pieces root"), .Bytes(hash32_to_vec(pr)))),
+                .None => {},
+            }
+            let leaf_entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+            leaf_entries.push((Vec.new<u8>(), .Dict(move meta_entries)))
+            .Dict(move leaf_entries)
+        },
+        .Dir(children) => {
+            let entries: Vec<(Vec<u8>, Value)> = Vec.with_capacity<(Vec<u8>, Value)>(children.len())
+            for i: u64 in 0u64..children.len() {
+                entries.push((std.bytes.of_str(children[i].0), file_tree_node_to_value(children[i].1)))
+            }
+            .Dict(move entries)
+        },
+    }
+}
+
+/// Feed `bytes` into a streaming v1 SHA-1 piece hasher emitting 20-byte digests every `piece_length` bytes.
+priv fn v1_hasher_feed(
+    mut hasher: std.crypto.Sha1,
+    mut in_piece: u64,
+    piece_length: u64,
+    data: [u8],
+    mut pieces_out: std.bytes.Bytes,
+) {
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let room: u64 = piece_length - in_piece
+        let take: u64 = if n - pos < room { n - pos } else { room }
+        hasher.update(data[pos..(pos + take)])
+        in_piece += take
+        pos += take
+        if in_piece == piece_length {
+            let digest: [u8; 20] = hasher.finish()
+            pieces_out.push_bytes(digest)
+            hasher.reset()
+            in_piece = 0u64
+        }
+    }
+}
+
+/// Feed `zero_count` zero bytes into the streaming v1 SHA-1 piece hasher (for BEP-47 hybrid padding).
+priv fn v1_hasher_feed_zeros(
+    mut hasher: std.crypto.Sha1,
+    mut in_piece: u64,
+    piece_length: u64,
+    zero_count: u64,
+    mut pieces_out: std.bytes.Bytes,
+) {
+    let zeros: [u8; 1024] = [0u8; 1024]
+    let rem: u64 = zero_count
+    while rem > 0u64 {
+        let chunk: u64 = if rem < 1024u64 { rem } else { 1024u64 }
+        v1_hasher_feed(mut hasher, mut in_piece, piece_length, zeros[0u64..chunk], mut pieces_out)
+        rem -= chunk
+    }
+}
+
+/// Build canonical `.torrent` Bencode bytes according to `b`'s configuration (`V1`, `V2`, or `Hybrid`).
+pub fn TorrentBuilder.build_bytes(b: TorrentBuilder) -> Vec<u8> fails { TorrentError } {
+    if b.name.is_empty() || b.files.is_empty() { fail .EmptyTorrent }
+    validate_path_segment(b.name)?
+
+    let pl: u64 = b.piece_length
+    if pl == 0u64 { fail .InvalidPieceLength { value: 0i64 } }
+    let need_v2: bool = b.version is .V2 | .Hybrid
+    let need_v1: bool = b.version is .V1 | .Hybrid
+    if need_v2 && (pl < MERKLE_BLOCK_SIZE || !is_power_of_two(pl)) {
+        fail .InvalidPieceLength { value: pl.to_i64() }
+    }
+
+    // Determine single-file vs multi-file layout and normalize file paths.
+    let single_file: bool = b.files.len() == 1u64 && (
+        b.files[0u64].path.is_empty()
+        || (b.files[0u64].path.len() == 1u64 && b.files[0u64].path[0u64] == b.name)
+    )
+
+    let norm_paths: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(b.files.len())
+    for i: u64 in 0u64..b.files.len() {
+        let p: Vec<str> = if single_file {
+            let sp: Vec<str> = Vec.new<str>()
+            sp.push(b.name.clone())
+            sp
+        } else {
+            if b.files[i].path.is_empty() { fail .InvalidPath }
+            for j: u64 in 0u64..b.files[i].path.len() {
+                validate_path_segment(b.files[i].path[j])?
+            }
+            b.files[i].path.clone()
+        }
+        norm_paths.push(move p)
+    }
+
+    let info_entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+    info_entries.push((std.bytes.of_str("name"), Value.str_bytes(b.name)))
+    info_entries.push((std.bytes.of_str("piece length"), .Int(pl.to_i64())))
+    if b.is_private {
+        info_entries.push((std.bytes.of_str("private"), .Int(1i64)))
+    }
+
+    // Build BEP-52 v2 structures (`meta version: 2`, `file tree`, `piece layers`).
+    let piece_layer_entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+    let seen_roots: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    if need_v2 {
+        let tree_children: Vec<(str, FileTreeNode)> = Vec.new<(str, FileTreeNode)>()
+        for i: u64 in 0u64..b.files.len() {
+            let f_data: [u8] = b.files[i].data.view_of()
+            let merkle: FileMerkleResult = merkle_file_hashes(f_data, pl)?
+            let meta: FileTreeMeta = FileTreeMeta {
+                length: f_data.len(),
+                pieces_root: merkle.pieces_root,
+                attr: .None,
+            }
+            insert_into_file_tree(mut tree_children, norm_paths[i].view_of(), 0u64, move meta)?
+
+            if f_data.len() > pl {
+                let .Some(pr) = merkle.pieces_root else { fail .InvalidFileTree }
+                let already: bool = for s: u64 in 0u64..seen_roots.len() {
+                    if seen_roots[s] == pr {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !already {
+                    seen_roots.push(pr)
+                    let layer_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(merkle.piece_layer.len() * 32u64)
+                    for k: u64 in 0u64..merkle.piece_layer.len() {
+                        layer_bytes.push_bytes(merkle.piece_layer[k])
+                    }
+                    piece_layer_entries.push((hash32_to_vec(pr), .Bytes(std.bytes.Bytes.into_vec(move layer_bytes))))
+                }
+            }
+        }
+        info_entries.push((std.bytes.of_str("meta version"), .Int(2i64)))
+        info_entries.push((std.bytes.of_str("file tree"), file_tree_node_to_value(.Dir(move tree_children))))
+    }
+
+    // Build BEP-3 v1 structures (`length` or `files`, plus `pieces`, with BEP-47 padding for multi-file Hybrid).
+    if need_v1 {
+        let hasher: std.crypto.Sha1 = std.crypto.Sha1.new()
+        let in_piece: u64 = 0u64
+        let pieces_out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        if single_file {
+            let f_data: [u8] = b.files[0u64].data.view_of()
+            info_entries.push((std.bytes.of_str("length"), .Int(f_data.len().to_i64())))
+            v1_hasher_feed(mut hasher, mut in_piece, pl, f_data, mut pieces_out)
+        } else {
+            let is_hybrid: bool = b.version is .Hybrid
+            let v1_file_list: Vec<Value> = Vec.new<Value>()
+            for i: u64 in 0u64..b.files.len() {
+                let f_data: [u8] = b.files[i].data.view_of()
+                let f_len: u64 = f_data.len()
+                let f_dict: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+                f_dict.push((std.bytes.of_str("length"), .Int(f_len.to_i64())))
+                let path_vals: Vec<Value> = Vec.with_capacity<Value>(norm_paths[i].len())
+                for j: u64 in 0u64..norm_paths[i].len() {
+                    path_vals.push(Value.str_bytes(norm_paths[i][j]))
+                }
+                f_dict.push((std.bytes.of_str("path"), .List(move path_vals)))
+                v1_file_list.push(.Dict(move f_dict))
+
+                v1_hasher_feed(mut hasher, mut in_piece, pl, f_data, mut pieces_out)
+
+                // BEP-52 / BEP-47 piece-alignment padding after non-last files in multi-file hybrid torrents.
+                if is_hybrid && (i + 1u64 < b.files.len()) && f_len > 0u64 {
+                    let rem: u64 = f_len % pl
+                    if rem != 0u64 {
+                        let pad_len: u64 = pl - rem
+                        let pad_dict: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+                        pad_dict.push((std.bytes.of_str("attr"), Value.str_bytes("p")))
+                        pad_dict.push((std.bytes.of_str("length"), .Int(pad_len.to_i64())))
+                        let pad_path: Vec<Value> = Vec.new<Value>()
+                        pad_path.push(Value.str_bytes(".pad"))
+                        pad_path.push(Value.str_bytes("${pad_len}"))
+                        pad_dict.push((std.bytes.of_str("path"), .List(move pad_path)))
+                        v1_file_list.push(.Dict(move pad_dict))
+
+                        v1_hasher_feed_zeros(mut hasher, mut in_piece, pl, pad_len, mut pieces_out)
+                    }
+                }
+            }
+            info_entries.push((std.bytes.of_str("files"), .List(move v1_file_list)))
+        }
+
+        if in_piece > 0u64 {
+            let digest: [u8; 20] = hasher.finish()
+            pieces_out.push_bytes(digest)
+        }
+        info_entries.push((std.bytes.of_str("pieces"), .Bytes(std.bytes.Bytes.into_vec(move pieces_out))))
+    }
+
+    // Build top-level dictionary.
+    let top_entries: Vec<(Vec<u8>, Value)> = Vec.new<(Vec<u8>, Value)>()
+    match b.announce {
+        .Some(a) => top_entries.push((std.bytes.of_str("announce"), Value.str_bytes(a))),
+        .None => {},
+    }
+    if !b.announce_list.is_empty() {
+        let tiers: Vec<Value> = Vec.with_capacity<Value>(b.announce_list.len())
+        for i: u64 in 0u64..b.announce_list.len() {
+            let tier: Vec<Value> = Vec.with_capacity<Value>(b.announce_list[i].len())
+            for j: u64 in 0u64..b.announce_list[i].len() {
+                tier.push(Value.str_bytes(b.announce_list[i][j]))
+            }
+            tiers.push(.List(move tier))
+        }
+        top_entries.push((std.bytes.of_str("announce-list"), .List(move tiers)))
+    }
+    match b.comment {
+        .Some(c) => top_entries.push((std.bytes.of_str("comment"), Value.str_bytes(c))),
+        .None => {},
+    }
+    match b.created_by {
+        .Some(cb) => top_entries.push((std.bytes.of_str("created by"), Value.str_bytes(cb))),
+        .None => {},
+    }
+    match b.creation_date {
+        .Some(ts) => top_entries.push((std.bytes.of_str("creation date"), .Int(ts))),
+        .None => {},
+    }
+    match b.encoding {
+        .Some(enc) => top_entries.push((std.bytes.of_str("encoding"), Value.str_bytes(enc))),
+        .None => {},
+    }
+    top_entries.push((std.bytes.of_str("info"), .Dict(move info_entries)))
+    if need_v2 {
+        top_entries.push((std.bytes.of_str("piece layers"), .Dict(move piece_layer_entries)))
+    }
+    if !b.url_list.is_empty() {
+        let urls: Vec<Value> = Vec.with_capacity<Value>(b.url_list.len())
+        for i: u64 in 0u64..b.url_list.len() {
+            urls.push(Value.str_bytes(b.url_list[i]))
+        }
+        top_entries.push((std.bytes.of_str("url-list"), .List(move urls)))
+    }
+
+    encode(.Dict(move top_entries))
+}
+
+/// Build and parse a canonical `Torrent` directly from `b` (guaranteeing exact `raw_info` and InfoHashes).
+pub fn TorrentBuilder.build(b: TorrentBuilder) -> Torrent fails { TorrentError } {
+    let raw: Vec<u8> = b.build_bytes()?
+    parse_torrent(raw.view_of())?
+}

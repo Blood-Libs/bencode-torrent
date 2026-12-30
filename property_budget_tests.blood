@@ -1,0 +1,302 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `validate_bencode`,
+/// `validate_bencode_with_options`, `is_valid_bencode`, and `find_top_dict_value_span`,
+/// plus `std.Tape` property & fuzz tests (encode->decode roundtrip, validator/decoder parity,
+/// trap-free arbitrary `[u8]` fuzzing across all parsers, Magnet URI roundtrips, and Torrent builder proofs).
+namespace bencode_torrent
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_bencode_happy(deep128: [u8]) -> bool fails { TorrentError } {
+    // Scalars, lists, nested canonical dicts, max i64 / min i64
+    validate_bencode("i0e")?
+    validate_bencode("i9223372036854775807e")?
+    validate_bencode("i-9223372036854775808e")?
+    validate_bencode("0:")?
+    validate_bencode("4:spam")?
+    validate_bencode("l4:spami-42ed1:a1:b2:zzli1ei2eeee")?
+
+    // Full torrent-like dictionary + zero-alloc raw `info` span extraction
+    let torrent_doc: str = "d8:announce15:http://t.io/ann4:infod6:lengthi1024e4:name4:demo12:piece lengthi16384e6:pieces20:01234567890123456789ee"
+    validate_bencode(torrent_doc)?
+    let span: Option<ByteSpan> = find_top_dict_value_span(torrent_doc, "info", DecodeOptions.strict())?
+
+    // Exact 128-level nesting validated iteratively with 0 heap allocations
+    validate_bencode(deep128)?
+
+    // Lenient unsorted dict validated with 0 heap allocations
+    validate_bencode_with_options("d1:bi1e1:ai2ee", DecodeOptions.lenient())?
+
+    // SHA-1 and SHA-256 InfoHash computation on raw info slice also executes with 0 heap allocs
+    let h1: InfoHashV1 = InfoHashV1.from_raw_info(torrent_doc)
+    let h2: InfoHashV2 = InfoHashV2.from_raw_info(torrent_doc)
+    let h2_trunc: InfoHashV1 = h2.to_truncated_v1()
+
+    let ok_flag: bool = is_valid_bencode("d1:ai1e1:bl0:i0eee")
+    ok_flag && span.is_some() && (h1.bytes[0u64] == h1.bytes[0u64]) && (h2_trunc.bytes[0u64] == h2.bytes[0u64])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_bencode_errors(deep129: [u8]) -> bool {
+    let e_empty: bool = (try validate_bencode("")).is_err()
+    let e_neg0: bool = (try validate_bencode("i-0e")).is_err()
+    let e_lz_int: bool = (try validate_bencode("i03e")).is_err()
+    let e_lz_str: bool = (try validate_bencode("03:abc")).is_err()
+    let e_ovf: bool = (try validate_bencode("i9223372036854775808e")).is_err()
+    let e_unsorted: bool = (try validate_bencode("d1:bi1e1:ai2ee")).is_err()
+    let e_dup: bool = (try validate_bencode("d1:ai1e1:ai2ee")).is_err()
+    let e_non_str: bool = (try validate_bencode("di1e1:ae")).is_err()
+    let e_trail: bool = (try validate_bencode("i1eEXTRA")).is_err()
+    let e_trunc: bool = (try validate_bencode("d1:a5:ab")).is_err()
+    let e_depth: bool = (try validate_bencode(deep129)).is_err()
+    let e_bool: bool = !is_valid_bencode("d1:bi1e1:ai2ee")
+
+    e_empty
+        && e_neg0
+        && e_lz_int
+        && e_lz_str
+        && e_ovf
+        && e_unsorted
+        && e_dup
+        && e_non_str
+        && e_trail
+        && e_trunc
+        && e_depth
+        && e_bool
+}
+
+test "budget: validate_bencode and find_top_dict_value_span execute with 0 heap allocs (up to depth 128)" {
+    let b128: std.bytes.Bytes = std.bytes.Bytes.with_capacity(260u64)
+    for _: u64 in 0u64..128u64 { b128.push_byte(108u8) }
+    b128.push_str("i0e")
+    for _: u64 in 0u64..128u64 { b128.push_byte(101u8) }
+
+    let b129: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262u64)
+    for _: u64 in 0u64..129u64 { b129.push_byte(108u8) }
+    b129.push_str("i0e")
+    for _: u64 in 0u64..129u64 { b129.push_byte(101u8) }
+
+    assert zero_alloc_validate_bencode_happy(b128.view_of())?
+    assert zero_alloc_validate_bencode_errors(b129.view_of())
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _: u64 in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_ascii_str(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _: u64 in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_bencode_value(mut t: std.Tape, max_depth: u64) -> Value {
+    let kind: u64 = if max_depth == 0u64 { t.pick(2u64) } else { t.pick(4u64) }
+    if kind == 0u64 {
+        let mode: u64 = t.pick(5u64)
+        let n: i64 = match mode {
+            0u64 => 0i64,
+            1u64 => std.i64.MAX,
+            2u64 => std.i64.MIN,
+            3u64 => t.pick(1_000_000u64).to_i64(),
+            _ => 0i64 - (t.pick(1_000_000u64) + 1u64).to_i64(),
+        }
+        .Int(n)
+    } else if kind == 1u64 {
+        .Bytes(draw_raw_bytes(mut t, 16u64))
+    } else if kind == 2u64 {
+        let count: u64 = t.pick(5u64)
+        let items: Vec<Value> = Vec.with_capacity<Value>(count)
+        for _: u64 in 0u64..count {
+            items.push(draw_bencode_value(mut t, max_depth - 1u64))
+        }
+        .List(move items)
+    } else {
+        // Build unique raw-byte keys (unsorted on purpose to exercise canonical encoder sorting).
+        let count: u64 = t.pick(5u64)
+        let entries: Vec<(Vec<u8>, Value)> = Vec.with_capacity<(Vec<u8>, Value)>(count)
+        for i: u64 in 0u64..count {
+            let key: Vec<u8> = Vec.new<u8>()
+            // Prefix with random byte + unique suffix byte so keys are guaranteed distinct but unsorted.
+            key.push(t.pick(256u64).to_u8())
+            key.push(i.to_u8())
+            let extra: u64 = t.pick(3u64)
+            for _: u64 in 0u64..extra {
+                key.push(t.pick(256u64).to_u8())
+            }
+            let val: Value = draw_bencode_value(mut t, max_depth - 1u64)
+            entries.push((move key, move val))
+        }
+        .Dict(move entries)
+    }
+}
+
+// --- Property & Fuzz Tests ---
+
+test "property: Bencode canonical encode -> validate -> decode -> re-encode lossless roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _: u64 in 0u64..32u64 {
+        let val: Value = draw_bencode_value(mut t, 4u64)
+        let wire: Vec<u8> = encode(val)
+        validate_bencode(wire.view_of())?
+        let decoded: Value = decode(wire.view_of())?
+        // Canonical re-encode must be byte-for-byte idempotent.
+        let wire2: Vec<u8> = encode(decoded)
+        assert wire2 == wire
+        let (pref_val, consumed) = decode_prefix(wire.view_of())?
+        assert consumed == wire.len()
+        assert pref_val == decoded
+    }
+}
+
+test "property: arbitrary bytes never trap in decode, validate_bencode, parse_torrent, or parse_magnet + exact validator parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bencode_bias: [u8; 25] = [
+        105u8, 100u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+        58u8, 45u8, 101u8, 108u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 0u8, 255u8,
+    ]
+    for _: u64 in 0u64..64u64 {
+        let use_bias: bool = t.pick(2u64) == 0u64
+        let n: u64 = t.pick(48u64)
+        let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+        for _: u64 in 0u64..n {
+            if use_bias {
+                bs.push(bencode_bias[t.pick(bencode_bias.len())])
+            } else {
+                bs.push(t.pick(256u64).to_u8())
+            }
+        }
+
+        let v_res: Result<(), TorrentError> = try validate_bencode(bs.view_of())
+        let d_res: Result<Value, TorrentError> = try decode(bs.view_of())
+        // Strict validator and decoder must agree 100% on validity!
+        assert v_res.is_ok() == d_res.is_ok()
+
+        let _ = try decode_prefix(bs.view_of())
+        let _ = try find_top_dict_value_span(bs.view_of(), "info", DecodeOptions.strict())
+        let _ = try parse_torrent(bs.view_of())
+
+        match (try std.text.from_utf8_slice(bs.view_of())) {
+            .Ok(s) => {
+                let _ = try parse_magnet(s)
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+test "property: Magnet URI lossless format -> parse roundtrip across v1, v2, hybrid, and all parameters" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name_alpha: [u8] = "abcXYZ 012+-_.~&=%/!"
+    let host_alpha: [u8] = "abc012.-"
+
+    for _: u64 in 0u64..24u64 {
+        let mode: u64 = t.pick(3u64) // 0 = v1, 1 = v2, 2 = hybrid
+        let raw_seed: Vec<u8> = draw_raw_bytes(mut t, 24u64)
+        let h1: Option<InfoHashV1> = if mode == 0u64 || mode == 2u64 {
+            .Some(InfoHashV1.from_raw_info(raw_seed.view_of()))
+        } else {
+            .None
+        }
+        let h2: Option<InfoHashV2> = if mode == 1u64 || mode == 2u64 {
+            .Some(InfoHashV2.from_raw_info(raw_seed.view_of()))
+        } else {
+            .None
+        }
+        let dn: Option<str> = if t.pick(2u64) == 0u64 {
+            .None
+        } else {
+            .Some(draw_ascii_str(mut t, name_alpha, 1u64, 16u64))
+        }
+        let xl: Option<u64> = if t.pick(2u64) == 0u64 { .None } else { .Some(t.pick(10_000_000u64)) }
+
+        let trackers: Vec<str> = Vec.new<str>()
+        let tr_cnt: u64 = t.pick(3u64)
+        for _: u64 in 0u64..tr_cnt {
+            trackers.push("https://${draw_ascii_str(mut t, host_alpha, 2u64, 8u64)}.test/ann?k=v&a=1")
+        }
+
+        let web_seeds: Vec<str> = Vec.new<str>()
+        let ws_cnt: u64 = t.pick(2u64)
+        for _: u64 in 0u64..ws_cnt {
+            web_seeds.push("https://${draw_ascii_str(mut t, host_alpha, 2u64, 6u64)}.cdn/data")
+        }
+
+        let peers: Vec<str> = Vec.new<str>()
+        if t.pick(2u64) == 1u64 {
+            peers.push("192.0.2.${t.pick(255u64)}:${1024u64 + t.pick(60000u64)}")
+        }
+
+        let select_only: Vec<SelectRange> = Vec.new<SelectRange>()
+        let so_cnt: u64 = t.pick(4u64)
+        for _: u64 in 0u64..so_cnt {
+            let s: u64 = t.pick(50u64)
+            let span: u64 = t.pick(10u64)
+            select_only.push(SelectRange { start: s, end: s + span })
+        }
+
+        let m: MagnetUri = MagnetUri {
+            info_hash_v1: h1,
+            info_hash_v2: h2,
+            display_name: dn,
+            trackers,
+            web_seeds,
+            exact_length: xl,
+            peers,
+            select_only,
+            extra_params: Vec.new<(str, str)>(),
+        }
+
+        let uri: str = format_magnet(m)
+        let reparsed: MagnetUri = parse_magnet(uri)?
+        assert reparsed == m
+        assert format_magnet(reparsed) == uri
+    }
+}
+
+test "property: TorrentBuilder v1, v2, and Hybrid build -> parse -> verify -> magnet roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _: u64 in 0u64..9u64 {
+        let ver: TorrentVersion = match t.pick(3u64) {
+            0u64 => .V1,
+            1u64 => .V2,
+            _ => .Hybrid,
+        }
+        let pl: u64 = if t.pick(2u64) == 0u64 { 16384u64 } else { 32768u64 }
+        let d0: Vec<u8> = draw_raw_bytes(mut t, 200u64)
+        let d1: Vec<u8> = draw_raw_bytes(mut t, 120u64)
+
+        let b: TorrentBuilder = TorrentBuilder.new(ver, "prop-pkg", pl)
+        b.set_announce("https://tracker.prop/ann")
+        b.set_private(t.pick(2u64) == 1u64)
+        b.add_file(["f0.bin"], d0.view_of())
+        b.add_file(["sub", "f1.bin"], d1.view_of())
+
+        let raw: Vec<u8> = b.build_bytes()?
+        validate_bencode(raw.view_of())?
+        let parsed: Torrent = parse_torrent(raw.view_of())?
+        assert parsed.version() == ver
+        assert parsed.info.total_length == d0.len() + d1.len()
+        assert parsed.to_bencode_bytes() == raw
+        assert parsed.verify_piece_layers()
+
+        if ver is .V2 | .Hybrid {
+            assert parsed.verify_file_merkle_v2(["f0.bin"], d0.view_of())?
+            assert parsed.verify_file_merkle_v2(["sub", "f1.bin"], d1.view_of())?
+        }
+
+        let mag: MagnetUri = parse_magnet(parsed.to_magnet_uri())?
+        assert mag.info_hash_v1 == parsed.info.info_hash_v1
+        assert mag.info_hash_v2 == parsed.info.info_hash_v2
+    }
+}
