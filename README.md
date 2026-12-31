@@ -1,5 +1,9 @@
 # `bencode_torrent`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bencode-torrent@v0.1.0 --name bencode_torrent` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` **BEP-3 Bencode** codec & zero-allocation validator, **BitTorrent v1 (BEP-3), v2 (BEP-52) & Hybrid** `.torrent` metainfo parser/builder/verifier, **FIPS 180-4 SHA-1/SHA-256 & BEP-52 16 KiB Merkle Tree** engine, and **Magnet URI (BEP-9 / BEP-52 / BEP-53)** codec.
 
 - **Pure & Capability-Free:** `caps: []`, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std` only), and **zero OS/filesystem I/O** — operates purely on `[u8]` and `str`.
@@ -103,6 +107,27 @@ blood lint
 - **Zero I/O Core (`caps: []`):** Reading `.torrent` files from disk, tracker HTTP/UDP announces, DHT queries, and BitTorrent peer-wire networking are intentionally outside this pure codec/metainfo package.
 - **Zero-Alloc Validator Depth Cap:** `validate_bencode` / `validate_bencode_with_options` uses a fixed stack frame array of `128` levels (`MAX_VALIDATOR_DEPTH = 128`) to guarantee `0` heap allocations; `opts.max_depth` values above `128` are capped at `128` in the zero-alloc validator.
 - **v2 Merkle Partial Block Audit Proofs:** `merkle_file_hashes`, `merkle_pieces_root`, and `verify_merkle_piece_layer` cover full file trees and piece-layer verification; peer-wire `BEP-52` incremental uncle-hash proof messages (`hash request` / `hashes`) belong to the peer-wire protocol layer.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bendy` 0.6.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`9034616317546718691`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 70-bencode-torrent Benchmark Workload (BEP-3 / BEP-52 Canonical Bencode Strict Decode & Re-Encode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.177 ms/call | 0.341 ms/call | **Blood 1.93× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1816 KiB | 2228 KiB | -18% |
+| **Native ELF binary** (stripped release) | 158.5 KiB | 325.5 KiB | -51% |
+| **Release build time** (cold) | 1.2s | 5.0s | 4.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.346 ms/call | 0.465 ms/call | **Blood 1.34× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 24.9 KiB / **9.9 KiB** | 50.2 KiB / 19.9 KiB | -50% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 15.2 KiB / **8.0 KiB** | 40.5 KiB / 18.7 KiB | -57% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0` (0.92s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.93× faster natively** (`0.177 ms` vs `0.341 ms`) and **Blood is 1.34× faster in WASM32** (-57% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -18% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
