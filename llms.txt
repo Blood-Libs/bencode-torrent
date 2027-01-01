@@ -24,3 +24,6 @@
 - `hash.blood` (368 LOC, 13 pub fn, 5 pub types)
 - `magnet.blood` (418 LOC, 4 pub fn, 2 pub types)
 - `torrent.blood` (1298 LOC, 2 pub fn, 9 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
