@@ -1,8 +1,18 @@
 # `bencode_torrent`
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bencode-torrent@v0.1.0 --name bencode_torrent` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/bencode-torrent/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/bencode-torrent/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/bencode-torrent@v0.1.0 --name bencode_torrent`
+> **Docs & Benchmarks:** [blood-libs.github.io/bencode-torrent/](https://blood-libs.github.io/bencode-torrent/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.177 ms | 0.341 ms | **Blood 1.93× faster** |
+| WASM32 `Oz` gz | 8.0 KiB | 18.7 KiB | -57% |
+| Native ELF / RSS | 158.5 KiB / 1816 KiB | 325.5 KiB / 2228 KiB | -51% ELF |
+| LLVM Tests | 23/23 passed (0.92s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood `v0.0.26` **BEP-3 Bencode** codec & zero-allocation validator, **BitTorrent v1 (BEP-3), v2 (BEP-52) & Hybrid** `.torrent` metainfo parser/builder/verifier, **FIPS 180-4 SHA-1/SHA-256 & BEP-52 16 KiB Merkle Tree** engine, and **Magnet URI (BEP-9 / BEP-52 / BEP-53)** codec.
 
@@ -111,7 +121,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bendy` 0.6.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`9034616317546718691`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bendy` 0.6.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`9034616317546718691`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** 70-bencode-torrent Benchmark Workload (BEP-3 / BEP-52 Canonical Bencode Strict Decode & Re-Encode)
 
