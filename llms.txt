@@ -1,0 +1,26 @@
+# bencode-torrent (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) BEP-3 canonical Bencode, BEP-52 BitTorrent v1/v2 .torrent metainfo, SHA-1/SHA-256 InfoHash, and Magnet URI codecs
+
+- Version: v0.1.0
+- Package name: bencode_torrent
+- Install: `blood pkg add github:Blood-Libs/bencode-torrent@v0.1.0 --name bencode_torrent`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/bencode-torrent
+- Docs: https://blood-libs.github.io/bencode-torrent/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.177 ms vs Rust 0.341 ms (1.93x Rust/Blood)
+- WASM32: Blood 0.346 ms vs Rust 0.465 ms
+- Native ELF: Blood 158.5 KiB vs Rust 325.5 KiB (-51%)
+- Peak RSS: Blood 1816 KiB vs Rust 2228 KiB (-18%)
+
+## Modules (5 source files, 3914 LOC, 33 pub fn)
+- `bencode.blood` (673 LOC, 14 pub fn, 5 pub types)
+- `error.blood` (119 LOC, 0 pub fn, 1 pub types)
+- `hash.blood` (368 LOC, 13 pub fn, 5 pub types)
+- `magnet.blood` (418 LOC, 4 pub fn, 2 pub types)
+- `torrent.blood` (1298 LOC, 2 pub fn, 9 pub types)
